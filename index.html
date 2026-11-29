@@ -38,7 +38,9 @@ mark{background:#ffe27a;color:inherit;border-radius:2px;padding:0 1px}
 .btn:disabled{opacity:.6;cursor:default}
 .btn.wide{width:100%;margin-top:18px;padding:11px}
 .btn.light{background:#eef0f2;color:var(--t);font-weight:500}
-.err{color:#c2382b;font-size:14px;margin-top:12px;min-height:1em}
+.err{color:#c2382b;font-size:14px;margin-top:12px;min-height:1em;overflow-wrap:anywhere}
+.err .pwfix{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.err .pwfix .btn{flex:1;min-width:150px}
 
 /* Hauptansicht */
 #app{height:100%;display:grid;grid-template-columns:260px var(--listw,360px) 1fr;grid-template-rows:100%}
@@ -2382,7 +2384,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.5.7';
+const VERSION = '1.5.8';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -2507,29 +2509,32 @@ const osId = () => { const u = navigator.userAgent; return /Windows/.test(u) ? 5
 const deviceParams = () => ({ os: osId(), osversion: (navigator.userAgentData?.platform || navigator.platform || 'Web'), appversion: VERSION, device: 'Notizen Web (' + (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android' : 'Browser') + ')', deviceid: deviceId(), timeformat: 'timestamp' });
 const errText = (r) => (r ? ` (pCloud-Meldung ${r.result}: ${r.error || 'ohne Text'})` : '');
 
-/** Anmeldung wie im offiziellen pCloud-Programm: Methode „login“ mit Passwort-Digest; bei Zwei-Faktor kommt 2297 mit token */
+/** Anmeldung wie im offiziellen pCloud-Programm: Methode „login“ mit Passwort-Digest; bei Zwei-Faktor kommt 2297 mit token.
+ *  1.5.8: höchstens EINE Anfrage je Server und keine Ersatzmethode „userinfo“ mehr (die liefert bei Zwei-Faktor
+ *  immer 2000 und verdeckte zusammen mit bis zu vier Anfragen je Tipp die eigentliche Antwort). Den zweiten Server
+ *  (api.pcloud.com) nur fragen, wenn der erste (EU, eapi) keine eindeutige Antwort gibt. Alle Antworten werden angezeigt. */
+const LOGIN_FINAL = new Set([2000, 4000, 2064, 2012, 1149]);
 async function pcloudLogin(email, password, remember) {
-  const hosts = API.override ? [API.override] : ['eapi.pcloud.com', 'api.pcloud.com'];
+  const hosts = API.override ? API.override.split(',') : ['eapi.pcloud.com', 'api.pcloud.com'];
   const results = [];
   for (const host of hosts) {
-    for (const method of ['login', 'userinfo']) {
-      const d = await API.call('getdigest', {}, { host, noAuth: true });
-      const pd = await sha1(password + (await sha1(email.trim().toLowerCase())) + d.digest);
-      const r = await API.call(method, {
-        getauth: 1, username: email.trim(), digest: d.digest, passworddigest: pd,
-        authexpire: remember ? 31536000 : 86400, authinactiveexpire: remember ? 7776000 : 43200, ...deviceParams(),
-      }, { host, noAuth: true, raw: true, post: true });
-      if (r.result === 0 && r.auth) return { host, auth: r.auth, email: r.email || email };
-      if (r.result === 2297 && r.token) return { host, tfaToken: r.token, hasDevices: !!r.hasdevices, tfaType: r.tfatype, email };
-      results.push(r);
-      if (r.result === 4000) break;
-    }
+    const d = await API.call('getdigest', {}, { host, noAuth: true });
+    const pd = await sha1(password + (await sha1(email.trim().toLowerCase())) + d.digest);
+    const r = await API.call('login', {
+      getauth: 1, username: email.trim(), digest: d.digest, passworddigest: pd,
+      authexpire: remember ? 31536000 : 86400, authinactiveexpire: remember ? 7776000 : 43200, ...deviceParams(),
+    }, { host, noAuth: true, raw: true, post: true });
+    if (r.result === 0 && r.auth) return { host, auth: r.auth, email: r.email || email };
+    if (r.result === 2297 && r.token) return { host, tfaToken: r.token, hasDevices: !!r.hasdevices, tfaType: r.tfatype, email };
+    results.push({ host, r });
+    if (LOGIN_FINAL.has(r.result)) break;
   }
-  const last = results.find((r) => r.result !== 2000) || results[0];
-  const code = last?.result;
-  if (code === 2000) throw new ApiError(code, 'pCloud hat die Anmeldung abgelehnt: E-Mail-Adresse oder Passwort stimmt nicht.' + errText(last));
-  if (code === 4000) throw new ApiError(code, 'Zu viele Anmeldeversuche. Bitte einige Minuten warten.' + errText(last));
-  throw new ApiError(code, 'Anmeldung fehlgeschlagen.' + errText(last));
+  const last = results[results.length - 1].r, code = last.result;
+  const all = results.map(({ host, r }) => `${host.replace(/^https?:\/\//, '')}: ${r.result} \u201E${r.error || 'ohne Text'}\u201C`).join('; ');
+  const detail = ` (Antwort von pCloud \u2013 ${all})`;
+  if (code === 2000) throw new ApiError(code, 'pCloud hat die Anmeldung abgelehnt: E-Mail-Adresse oder Passwort stimmt nicht.' + detail);
+  if (code === 4000) throw new ApiError(code, 'pCloud meldet zu viele Anmeldeversuche. Bitte mindestens 30 Minuten warten und dann nur einmal erneut versuchen.' + detail);
+  throw new ApiError(code, 'Anmeldung fehlgeschlagen.' + detail);
 }
 async function pcloudTfaSend(host, token, via) {
   const r = await API.call(via === 'sms' ? 'tfa_sendcodeviasms' : 'tfa_sendcodeviasysnotification', { token }, { host, noAuth: true, raw: true, post: true });
@@ -4306,9 +4311,24 @@ function bind() {
   $('#loginform').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = $('#loginbtn');
-    const email = $('#email').value.trim(), pw = $('#pw').value, remember = $('#remember').checked;
+    const email = $('#email').value.trim(), remember = $('#remember').checked;
+    let pw = $('#pw').value;
     if (!email || !pw) { $('#loginerr').textContent = 'Bitte E-Mail-Adresse und Passwort eingeben.'; return; }
+    if (btn.disabled) return;
+    // 1.5.8: eingefügtes Passwort mit Leerzeichen am Anfang oder Ende? (Zeilenumbrüche entfernt das Passwortfeld selbst) Erst nachfragen, nichts senden.
+    if (pw !== pw.trim() && e.submitter?.id !== 'pwkeep') {
+      const box = $('#loginerr'); box.textContent = '';
+      box.append(document.createTextNode('Das Passwort beginnt oder endet mit einem Leerzeichen (passiert leicht beim Einfügen). Es wurde noch nichts an pCloud gesendet.'));
+      const row = document.createElement('div'); row.className = 'pwfix';
+      const b1 = document.createElement('button'); b1.type = 'button'; b1.className = 'btn'; b1.textContent = 'Entfernen und anmelden';
+      b1.onclick = () => { $('#pw').value = pw.trim(); $('#loginform').requestSubmit(); };
+      const b2 = document.createElement('button'); b2.type = 'submit'; b2.id = 'pwkeep'; b2.className = 'btn light'; b2.textContent = 'Unverändert senden';
+      b2.setAttribute('form', 'loginform');
+      row.append(b1, b2); box.append(row);
+      return;
+    }
     btn.disabled = true; $('#loginerr').textContent = ''; btn.textContent = 'Anmelden …';
+    let failed = false;
     try {
       const r = await pcloudLogin(email, pw, remember);
       if (r.tfaToken) {
@@ -4319,8 +4339,15 @@ function bind() {
         if (r.hasDevices) sendTfa('notif'); else $('#tfainfo').textContent = 'Geben Sie den Code aus Ihrer Authentifizierungs-App ein oder lassen Sie ihn per SMS senden.';
         $('#tfacode').focus();
       } else { $('#pw').value = ''; await afterLogin(r.host, r.auth, r.email, remember); }
-    } catch (err) { $('#loginerr').textContent = err.message; }
-    finally { btn.disabled = false; btn.textContent = 'Anmelden'; }
+    } catch (err) { $('#loginerr').textContent = err.message; failed = true; }
+    finally {
+      // 1.5.8: nach einer Ablehnung 20 s Pause, damit nicht mehrere Versuche kurz hintereinander bei pCloud ankommen
+      if (failed) {
+        let n = 20;
+        const tick = () => { if (n <= 0) { btn.disabled = false; btn.textContent = 'Anmelden'; return; } btn.textContent = `Erneut möglich in ${n} s`; n--; setTimeout(tick, 1000); };
+        tick();
+      } else { btn.disabled = false; btn.textContent = 'Anmelden'; }
+    }
   });
   $('#tfaform').addEventListener('submit', async (e) => {
     e.preventDefault();
