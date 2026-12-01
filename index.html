@@ -2384,7 +2384,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.5.8';
+const VERSION = '1.5.9';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3404,6 +3404,14 @@ const Links = {
     if (!l) return;
     if (this.isPc() && this.pref() === 'app') { this.pending = null; this.toApp(l, true); return; }
     this.tryOpen();
+  },
+  /** 1.5.9: Link aufgerufen, im Browser nicht angemeldet → Notizen-App anbieten */
+  offerApp(l) {
+    const what = l.type === 'notebook' ? 'dieses Notizbuch' : 'diese Notiz';
+    this.bar(`Möchten Sie ${what} in der Notizen-App am PC öffnen?`, [
+      { label: 'In der Notizen-App öffnen', primary: true, run: (remember) => { if (remember) store.set('linkopen', 'app'); this.pending = null; this.toApp(l, false); } },
+      { label: 'Im Browser anmelden', primary: false, run: (remember) => { if (remember) store.set('linkopen', 'web'); } },
+    ]);
   },
   toApp(l, viaLink) {
     location.href = this.appUrl(l);
@@ -4473,6 +4481,8 @@ function init() {
   $('#remember').checked = store.get('remember', true);
   // am PC mit „In der Notizen-App öffnen“ gemerkt: gleich weiterreichen
   if (linked && Links.isPc() && Links.pref() === 'app') Links.route(linked);
+  // 1.5.9: nicht angemeldet am PC → gleich anbieten, den Link in der Notizen-App zu öffnen (ohne Anmeldung im Browser)
+  else if (linked && Links.isPc() && !(store.get('auth') && store.get('host'))) Links.offerApp(linked);
   const auth = store.get('auth'), host = store.get('host');
   if (auth && host) {
     API.auth = auth; API.host = host;
