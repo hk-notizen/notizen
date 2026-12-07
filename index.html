@@ -312,7 +312,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
       <button class="btn wide" id="oauthbtn" type="button">Mit pCloud anmelden</button>
       <label class="check"><input type="checkbox" id="remember" checked><span>Auf diesem Gerät angemeldet bleiben<br><span style="font-size:12px;color:#6b7280">Notiztexte werden dann auf diesem Gerät zwischengespeichert – nur auf eigenen Geräten verwenden.</span></span></label>
       <p class="ohint">Es öffnet sich die Anmeldeseite von pCloud. Dort mit E-Mail-Adresse, Passwort und Code anmelden und den Zugriff für „Notizen (privat)“ erlauben. Danach geht es automatisch hierher zurück.</p>
-      <p class="olinks"><a href="#" id="oauthpoll">Kommt die App danach nicht zurück? Freigabe in eigenem Fenster</a><a href="#" id="pwshow">Mit Passwort anmelden (alter Weg)</a></p>
+      <p class="olinks"><a href="#" id="oauthpoll">Kommt die App danach nicht zurück? Freigabe in eigenem Fenster</a></p>
     </div>
     <div id="oauthwait" class="hidden">
       <p id="oauthwaitinfo" style="font-size:14px;margin:4px 0 12px"></p>
@@ -323,34 +323,8 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
       <button class="btn wide" id="oauthok" type="button">Anmeldung abschließen</button>
       <button class="btn light wide" id="oauthno" type="button" style="margin-top:8px">Verwerfen</button>
     </div>
-    <form id="loginform" autocomplete="on">
-      <div id="pwbox" class="hidden">
-        <label for="email">pCloud-E-Mail-Adresse</label>
-        <input type="email" id="email" name="username" autocomplete="username" inputmode="email" autocapitalize="off" spellcheck="false">
-        <label for="pw">pCloud-Passwort</label>
-        <input type="password" id="pw" name="password" autocomplete="current-password">
-        <p class="ohint">Hinweis: pCloud verlangt bei dieser Anmeldeart seit Ende November 2026 eine Prüfung (reCAPTCHA), die außerhalb von pCloud nicht möglich ist. Sie funktioniert deshalb zurzeit nicht.</p>
-        <button class="btn wide" id="loginbtn" type="submit">Anmelden</button>
-        <button class="btn light wide" id="pwhide" type="button" style="margin-top:8px">Zurück</button>
-      </div>
-    </form>
-    <form id="tfaform" autocomplete="off">
-      <div id="tfabox" class="hidden">
-        <p id="tfainfo" style="font-size:14px;margin:4px 0 0"></p>
-        <label for="tfacode" id="tfalabel">Sicherheitscode</label>
-        <input type="text" id="tfacode" inputmode="numeric" autocomplete="one-time-code">
-        <label class="check"><input type="checkbox" id="tfatrust" checked><span>Keinen Code in den nächsten 30 Tagen anfordern</span></label>
-        <button class="btn wide" id="tfabtn" type="submit">Bestätigen</button>
-        <p style="font-size:13px;margin:14px 0 0;display:flex;flex-direction:column;gap:8px">
-          <a href="#" id="tfanotif">Code erneut als pCloud-Benachrichtigung senden</a>
-          <a href="#" id="tfasms">Den Code per SMS senden</a>
-          <a href="#" id="tfarec">Wiederherstellungscode verwenden</a>
-        </p>
-        <button class="btn light wide" id="tfaback" type="button">Zurück</button>
-      </div>
-    </form>
     <div class="err" id="loginerr"></div>
-    <p style="font-size:12px;color:#9aa1a9;margin:14px 0 0">Die Anmeldung geht direkt an pCloud. Ihr Passwort sieht diese App nicht.</p>
+    <p style="font-size:12px;color:#9aa1a9;margin:14px 0 0">Die Anmeldung geht direkt an pCloud. Ihr Passwort sieht diese App nicht. Die Notizen werden über Ihren eigenen Server kroeger-notizen.de aus pCloud geladen.</p>
   </div>
 </div>
 
@@ -2406,7 +2380,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -2439,40 +2413,13 @@ const store = {
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif', ico: 'image/x-icon', heic: 'image/heic', pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', html: 'text/html', htm: 'text/html', json: 'application/json', xml: 'application/xml', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', webm: 'audio/webm', mp4: 'video/mp4', mov: 'video/quicktime', woff2: 'font/woff2', woff: 'font/woff', ttf: 'font/ttf', otf: 'font/otf', css: 'text/css', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', doc: 'application/msword', xls: 'application/vnd.ms-excel', zip: 'application/zip', eml: 'message/rfc822' };
 const mimeOf = (n) => MIME[(String(n).split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
 
-// ---------------------------------------------------------------- SHA-1 (für die Anmeldung per Digest)
-async function sha1(str) {
-  const data = new TextEncoder().encode(str);
-  if (window.crypto?.subtle) {
-    try { const h = await crypto.subtle.digest('SHA-1', data); return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join(''); } catch {}
-  }
-  // Ersatz, falls WebCrypto fehlt
-  const l = data.length, words = new Uint32Array((((l + 8) >> 6) + 1) * 16);
-  for (let i = 0; i < l; i++) words[i >> 2] |= data[i] << (24 - (i % 4) * 8);
-  words[l >> 2] |= 0x80 << (24 - (l % 4) * 8);
-  words[words.length - 1] = l * 8;
-  let [a, b, c, d, e] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-  const w = new Uint32Array(80), rol = (x, n) => (x << n) | (x >>> (32 - n));
-  for (let i = 0; i < words.length; i += 16) {
-    for (let t = 0; t < 80; t++) w[t] = t < 16 ? words[i + t] : rol(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
-    let [A, B, C, D, E] = [a, b, c, d, e];
-    for (let t = 0; t < 80; t++) {
-      const f = t < 20 ? (B & C) | (~B & D) : t < 40 ? B ^ C ^ D : t < 60 ? (B & C) | (B & D) | (C & D) : B ^ C ^ D;
-      const k = t < 20 ? 0x5a827999 : t < 40 ? 0x6ed9eba1 : t < 60 ? 0x8f1bbcdc : 0xca62c1d6;
-      const tmp = (rol(A, 5) + f + E + k + w[t]) >>> 0;
-      E = D; D = C; C = rol(B, 30) >>> 0; B = A; A = tmp;
-    }
-    a = (a + A) >>> 0; b = (b + B) >>> 0; c = (c + C) >>> 0; d = (d + D) >>> 0; e = (e + E) >>> 0;
-  }
-  return [a, b, c, d, e].map((x) => x.toString(16).padStart(8, '0')).join('');
-}
-
 // ---------------------------------------------------------------- pCloud
 class ApiError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 const AUTH_ERRORS = new Set([1000, 2000, 2094, 2095, 2205]);
 const API = {
   host: null,
   auth: null,
-  authParam: 'auth', // 1.6.0: 'access_token' bei Anmeldung über pCloud-Freigabe (OAuth)
+  authParam: 'access_token', // seit 1.7.0 nur noch Anmeldung über die pCloud-Freigabe (OAuth)
   override: null, // nur für Tests: andere Adresse der Schnittstelle
   base(h) { h = h || this.host; return /^https?:\/\//.test(h) ? h.replace(/\/$/, '') : 'https://' + h; },
   scheme() { return this.base().startsWith('http://') ? 'http://' : 'https://'; },
@@ -2482,6 +2429,8 @@ const API = {
       params = { ...params, code: Reader.code };
       opt = { ...opt, noAuth: true };
     }
+    // 1.7.0: angemeldete Aufrufe laufen über den eigenen Server (kroeger-notizen.de), siehe NZ
+    if (!opt.noAuth && this.auth) return NZ.api(method, params, opt);
     const p = new URLSearchParams();
     if (this.auth && !opt.noAuth) p.set(this.authParam, this.auth);
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') p.set(k, String(v));
@@ -2515,65 +2464,134 @@ const API = {
     }
     return j;
   },
-  /** Datei-Link (für große Anhänge, die nicht gebündelt geladen werden) */
-  async fileUrl(fileid, download = false) {
-    const r = await this.call('getfilelink', download ? { fileid, forcedownload: 1 } : { fileid });
-    return this.scheme() + r.hosts[0] + r.path;
+};
+
+// ---------------------------------------------------------------- 1.7.0: eigener Server (Notizen-Vermittler)
+// pCloud sperrt für die Freigabe „Notizen (privat)“ das Herunterladen aus dem Browser (getzip → 1000,
+// Download-Links sind an die IP-Adresse gebunden). Deshalb gehen alle angemeldeten Aufrufe an den eigenen
+// Server https://kroeger-notizen.de, der sie an pCloud weiterreicht und Dateien selbst herunterlädt:
+//   /api/<methode>   einfache Methoden (listfolder, createfolderifnotexists, …)
+//   /paket?fileids=  mehrere Dateien als ZIP (Eintragsname = fileid, Fehlende in _fehlend.json)
+//   /datei?fileid=   eine Datei (große Anhänge)
+//   /hochladen       Datei speichern (uploadfile)
+// Der Zugriffsschlüssel geht als Kopfzeile „Authorization: Bearer …“ mit; der Server speichert nichts.
+// Anmeldung (my.pcloud.com/oauth2, userinfo) und Lesefreigaben (getpubzip) laufen weiter direkt bei pCloud.
+const NZ = {
+  BASE: 'https://kroeger-notizen.de',
+  override: null,                 // nur für Tests: andere Serveradresse (?nz=…)
+  PAKET_DATEIEN: 150,             // Server erlaubt 200
+  PAKET_BYTES: 16 * 1048576,      // Summe je Paket (Server-Grenze 48 MB)
+  EINZELN_AB: 20 * 1048576,       // größere Dateien einzeln über /datei (Server-Grenze im Paket 25 MB)
+  status: null,                   // letzte Antwort von /status
+  base() { return (this.override || this.BASE).replace(/\/$/, ''); },
+  head(extra) { return { Authorization: 'Bearer ' + API.auth, ...(extra || {}) }; },
+  netErr() { return new ApiError(-1, 'Keine Verbindung zum Notizen-Server (kroeger-notizen.de). Bitte die Internetverbindung prüfen.'); },
+  timeoutErr() { return new ApiError(-4, 'Der Notizen-Server antwortet nicht rechtzeitig.'); },
+  /** fetch mit optionalem Zeitlimit für die ganze Antwort; liefert { r, json } oder { r, body } (Uint8Array) */
+  async req(path, init = {}, timeout = 0, asJson = false) {
+    const ac = timeout && window.AbortController ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), timeout) : null;
+    try {
+      let r;
+      try { r = await fetch(this.base() + path, { ...init, ...(ac ? { signal: ac.signal } : {}) }); }
+      catch { throw (ac && ac.signal.aborted) ? this.timeoutErr() : this.netErr(); }
+      const ct = r.headers.get('content-type') || '';
+      let body;
+      try { body = new Uint8Array(await r.arrayBuffer()); }
+      catch { throw (ac && ac.signal.aborted) ? this.timeoutErr() : new ApiError(-1, 'Verbindung zum Notizen-Server unterbrochen.'); }
+      if (ct.includes('json') || asJson) {
+        let j;
+        try { j = JSON.parse(u8text(body)); } catch { throw new ApiError(r.status || -2, 'Unerwartete Antwort vom Notizen-Server (' + r.status + ').'); }
+        return { r, json: j };
+      }
+      if (!r.ok) throw new ApiError(r.status, 'Der Notizen-Server antwortet mit Fehler ' + r.status + '.');
+      return { r, body };
+    } finally { if (timer) clearTimeout(timer); }
+  },
+  /** pCloud- bzw. Server-Fehler aus einer JSON-Antwort in ApiError umsetzen */
+  check(j) {
+    if (!j || !j.result) return j;
+    const own = j.result >= 9000 && j.result < 10000; // Meldungen des Servers selbst
+    const e = new ApiError(j.result, own ? 'Notizen-Server: ' + (j.error || 'Fehler') + ' (' + j.result + ')' : (j.error || 'Fehler ' + j.result));
+    if (AUTH_ERRORS.has(j.result) || j.result === 9002) e.auth = true;
+    throw e;
+  },
+  async api(method, params = {}, opt = {}) {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') p.set(k, String(v));
+    const init = opt.post ? { method: 'POST', body: p, headers: this.head() } : { headers: this.head() };
+    const { json } = await this.req('/api/' + method + (opt.post ? '' : '?' + p.toString()), init, opt.timeout || 0, true);
+    return opt.raw ? json : this.check(json);
+  },
+  /** eine Datei über /datei */
+  async datei(fileid, timeout = 300000) {
+    const { json, body } = await this.req('/datei?fileid=' + encodeURIComponent(fileid), { headers: this.head() }, timeout);
+    if (json) { this.check(json); throw new ApiError(-2, 'Unerwartete Antwort vom Notizen-Server.'); }
+    return body;
+  },
+  /** mehrere Dateien über /paket (komprimiert); Ergebnis Map fileid → Uint8Array, dazu fehlend { fileid: Grund } */
+  async paket(ids, timeout = 120000) {
+    const { json, body } = await this.req('/paket?z=1&fileids=' + ids.join(','), { headers: this.head() }, timeout);
+    if (json) { this.check(json); throw new ApiError(-2, 'Unerwartete Antwort vom Notizen-Server.'); }
+    let z;
+    try { z = fflate.unzipSync(body); } catch { throw new ApiError(-2, 'Das Paket vom Notizen-Server ist unvollständig.'); }
+    let fehlend = {};
+    try { fehlend = JSON.parse(u8text(z['_fehlend.json'] || new Uint8Array())) || {}; } catch {}
+    const out = new Map();
+    for (const [k, v] of Object.entries(z)) if (k !== '_fehlend.json') out.set(k, v);
+    return { out, fehlend };
+  },
+  /** Dateien holen. list: pCloud-Metadaten ({ fileid, size, name }); key(f): Name im Ergebnis.
+   *  Pakete nach Anzahl und Größe, große Dateien einzeln; Fehlende werden einmal einzeln nachgeholt –
+   *  fehlt danach noch etwas, gibt es einen Fehler (der Abgleich versucht es dann erneut). */
+  async files(list, key = (f) => f.name, opt = {}) {
+    const res = {};
+    const single = [], groups = [];
+    let cur = [], bytes = 0;
+    for (const f of list) {
+      if (!f) continue;
+      if (list.length === 1 || (f.size || 0) > this.EINZELN_AB) { single.push(f); continue; }
+      if (cur.length && (cur.length >= this.PAKET_DATEIEN || bytes + (f.size || 0) > this.PAKET_BYTES)) { groups.push(cur); cur = []; bytes = 0; }
+      cur.push(f); bytes += f.size || 0;
+    }
+    if (cur.length) groups.push(cur);
+    const retry = [];
+    for (const g of groups) {
+      const { out, fehlend } = await this.paket(g.map((f) => f.fileid), opt.timeout);
+      for (const f of g) {
+        const u8 = out.get(String(f.fileid));
+        if (u8) { res[key(f)] = u8; continue; }
+        const grund = String(fehlend[String(f.fileid)] || '');
+        const code = parseInt(grund, 10);
+        if (AUTH_ERRORS.has(code)) { const e = new ApiError(code, 'pCloud: ' + grund); e.auth = true; throw e; }
+        retry.push(f);
+      }
+    }
+    for (const f of [...single, ...retry]) res[key(f)] = await this.datei(f.fileid, Math.max(opt.timeout || 0, 300000));
+    return res;
+  },
+  /** Datei in einen pCloud-Ordner speichern (/hochladen → uploadfile) */
+  async upload(folderid, name, blob) {
+    const q = new URLSearchParams({ folderid, filename: name });
+    const { json } = await this.req('/hochladen?' + q, { method: 'POST', body: blob, headers: this.head({ 'Content-Type': 'application/octet-stream' }) }, 0, true);
+    this.check(json);
+    return json.metadata && json.metadata[0];
+  },
+  /** Lebenszeichen des Servers (ohne Anmeldung) */
+  async ping() {
+    try { const { json } = await this.req('/status', {}, 10000, true); this.status = json; }
+    catch (e) { this.status = { fehler: e.message }; }
+    return this.status;
   },
 };
 
-function deviceId() {
-  let id = store.get('deviceid');
-  if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)); store.set('deviceid', id, true); }
-  return id;
-}
-/** Betriebssystem-Kennung wie im offiziellen pCloud-Programm (pcompat.h): 5 Windows, 6 macOS, 7 Linux, 0 sonstige */
-const osId = () => { const u = navigator.userAgent; return /Windows/.test(u) ? 5 : /iPhone|iPad|iPod/.test(u) ? 0 : /Mac OS X/.test(u) ? 6 : /Android/.test(u) ? 0 : /Linux/.test(u) ? 7 : 0; };
-const deviceParams = () => ({ os: osId(), osversion: (navigator.userAgentData?.platform || navigator.platform || 'Web'), appversion: VERSION, device: 'Notizen Web (' + (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android' : 'Browser') + ')', deviceid: deviceId(), timeformat: 'timestamp' });
-const errText = (r) => (r ? ` (pCloud-Meldung ${r.result}: ${r.error || 'ohne Text'})` : '');
-
-/** Anmeldung wie im offiziellen pCloud-Programm: Methode „login“ mit Passwort-Digest; bei Zwei-Faktor kommt 2297 mit token.
- *  1.5.8: höchstens EINE Anfrage je Server und keine Ersatzmethode „userinfo“ mehr (die liefert bei Zwei-Faktor
- *  immer 2000 und verdeckte zusammen mit bis zu vier Anfragen je Tipp die eigentliche Antwort). Den zweiten Server
- *  (api.pcloud.com) nur fragen, wenn der erste (EU, eapi) keine eindeutige Antwort gibt. Alle Antworten werden angezeigt. */
-const LOGIN_FINAL = new Set([2000, 4000, 2064, 2012, 1149]);
-async function pcloudLogin(email, password, remember) {
-  const hosts = API.override ? API.override.split(',') : ['eapi.pcloud.com', 'api.pcloud.com'];
-  const results = [];
-  for (const host of hosts) {
-    const d = await API.call('getdigest', {}, { host, noAuth: true });
-    const pd = await sha1(password + (await sha1(email.trim().toLowerCase())) + d.digest);
-    const r = await API.call('login', {
-      getauth: 1, username: email.trim(), digest: d.digest, passworddigest: pd,
-      authexpire: remember ? 31536000 : 86400, authinactiveexpire: remember ? 7776000 : 43200, ...deviceParams(),
-    }, { host, noAuth: true, raw: true, post: true });
-    if (r.result === 0 && r.auth) return { host, auth: r.auth, email: r.email || email };
-    if (r.result === 2297 && r.token) return { host, tfaToken: r.token, hasDevices: !!r.hasdevices, tfaType: r.tfatype, email };
-    results.push({ host, r });
-    if (LOGIN_FINAL.has(r.result)) break;
-  }
-  const last = results[results.length - 1].r, code = last.result;
-  const all = results.map(({ host, r }) => `${host.replace(/^https?:\/\//, '')}: ${r.result} \u201E${r.error || 'ohne Text'}\u201C`).join('; ');
-  const detail = ` (Antwort von pCloud \u2013 ${all})`;
-  if (code === 2000) throw new ApiError(code, 'pCloud hat die Anmeldung abgelehnt: E-Mail-Adresse oder Passwort stimmt nicht.' + detail);
-  if (code === 4000) throw new ApiError(code, 'pCloud meldet zu viele Anmeldeversuche. Bitte mindestens 30 Minuten warten und dann nur einmal erneut versuchen.' + detail);
-  throw new ApiError(code, 'Anmeldung fehlgeschlagen.' + detail);
-}
-async function pcloudTfaSend(host, token, via) {
-  const r = await API.call(via === 'sms' ? 'tfa_sendcodeviasms' : 'tfa_sendcodeviasysnotification', { token }, { host, noAuth: true, raw: true, post: true });
-  if (r.result) throw new ApiError(r.result, (r.result === 2064 ? 'Die Anmeldung ist abgelaufen. Bitte neu anmelden.' : 'Der Code konnte nicht gesendet werden.') + errText(r));
-  if (via === 'sms') return r.phonedata ? `+${r.phonedata.countrycode || ''} ${r.phonedata.msisdn || ''}`.trim() : '';
-  return (r.devices || []).map((x) => x.name).filter(Boolean).join(', ');
-}
-async function pcloudTfa(host, token, code, trust, recovery, remember) {
-  const r = await API.call(recovery ? 'tfa_loginwithrecoverycode' : 'tfa_login', {
-    token, code: code.replace(/\s+/g, ''), trustdevice: trust ? 1 : 0, getauth: 1,
-    authexpire: remember ? 31536000 : 86400, authinactiveexpire: remember ? 7776000 : 43200, ...deviceParams(),
-  }, { host, noAuth: true, raw: true, post: true });
-  if (r.result === 0 && r.auth) return r.auth;
-  if (r.result === 2064) throw new ApiError(r.result, 'Die Zeit für den Code ist abgelaufen. Bitte „Zurück“ und neu anmelden.' + errText(r));
-  if (r.result === 2012) throw new ApiError(r.result, 'Der Code ist falsch.' + errText(r));
-  throw new ApiError(r.result, 'Code nicht akzeptiert.' + errText(r));
+/** Dateien laden: angemeldet über den eigenen Server, bei Lesefreigaben wie bisher als Paket direkt von pCloud
+ *  (getpubzip; Ergebnis dort nach Dateinamen benannt). */
+async function getFiles(list, key, opt = {}) {
+  list = list.filter(Boolean);
+  if (!list.length) return {};
+  if (Reader.code || !API.auth) return unzip(await API.call('getzip', { fileids: list.map((f) => f.fileid).join(',') }, { binary: true, post: true, timeout: opt.timeout }));
+  return NZ.files(list, key, opt);
 }
 
 // ---------------------------------------------------------------- 1.6.0: Anmeldung über pCloud-Freigabe (OAuth 2.0)
@@ -3271,6 +3289,8 @@ async function listFolder(params) {
 
 const SEARCH_INDEX_VERSION = 1;
 const SYNC_BATCH = 25, SYNC_PARALLEL = 4, SYNC_TIMEOUT = 45000;
+// 1.7.0: über den eigenen Server größere Pakete (je Notiz meist 2–3 Dateien; Server-Grenze 200 Dateien je Paket)
+const NZ_BATCH = 60, NZ_BATCH_FILES = 150, NZ_BATCH_BYTES = 4e6, NZ_TIMEOUT = 90000;
 async function sync(manual = false) {
   if (S.syncing || !API.auth) return;
   S.syncing = true;
@@ -3290,7 +3310,7 @@ async function sync(manual = false) {
     const metaSig = metaFiles.map((f) => f.name + fsig(f)).join('|');
     let meta = Cache.enabled ? await Cache.getKv('meta') : null;
     if (!meta || meta.sig !== metaSig) {
-      const z = unzip(await API.call('getzip', { fileids: metaFiles.map((f) => f.fileid).join(',') }, { binary: true, post: true }));
+      const z = await getFiles(metaFiles);
       const j = (n, d) => { try { return z[n] ? JSON.parse(u8text(z[n])) : d; } catch { return d; } };
       meta = { sig: metaSig, notebooks: j('notebooks.json', []), tags: j('tags.json', []), searches: j('searches.json', []), settings: j('settings.json', {}), workspaces: j('workspaces.json', []) };
       if (Cache.enabled) await Cache.setKv('meta', meta);
@@ -3319,11 +3339,14 @@ async function sync(manual = false) {
     for (let i = 0; i < changed.length;) {
       const batch = [];
       let bytes = 0;
-      while (i < changed.length && batch.length < SYNC_BATCH && bytes < 3e6) {
+      let nfiles = 0;
+      while (i < changed.length && batch.length < NZ_BATCH && bytes < NZ_BATCH_BYTES && nfiles + 2 + changed[i].text.length <= NZ_BATCH_FILES) {
         const n = changed[i++];
         batch.push(n);
+        nfiles += 2 + n.text.length;
         bytes += (n.files['note.json']?.size || 0) + (n.files['content.html']?.size || 0) + n.text.reduce((s, t) => s + (t.size || 0), 0);
       }
+      if (!batch.length) batch.push(changed[i++]); // Notiz mit sehr vielen Anhangstexten: allein
       queue.push({ batch, tries: 0 });
     }
     const doneIds = [];
@@ -3332,12 +3355,15 @@ async function sync(manual = false) {
     const status = () => setStatus(`Lade Notizen … ${loaded} von ${total}`);
     if (total) status();
     const loadBatch = async (batch) => {
-      const exclude = [];
+      // 1.7.0: einzelne Dateien statt ganzer Ordner (getzip ist für die Freigabe gesperrt); Namen wie früher im Paket
+      const want = [], keyOf = new Map();
       for (const n of batch) {
-        for (const [name, f] of Object.entries(n.files)) if (name !== 'note.json' && name !== 'content.html') exclude.push(f.fileid);
-        for (const r of n.res) exclude.push(r.fileid);
+        const add = (f, rel) => { if (f) { want.push(f); keyOf.set(f.fileid, n.id + '/' + rel); } };
+        add(n.files['note.json'], 'note.json');
+        add(n.files['content.html'], 'content.html');
+        for (const t of n.text) add(t, 'res/.text/' + t.name);
       }
-      const z = unzip(await API.call('getzip', { folderids: batch.map((n) => n.folderid).join(','), excludefileids: exclude.join(',') }, { binary: true, post: true, timeout: SYNC_TIMEOUT }));
+      const z = await getFiles(want, (f) => keyOf.get(f.fileid), { timeout: NZ_TIMEOUT });
       const out = [];
       for (const n of batch) {
         const p = n.id + '/';
@@ -3579,7 +3605,7 @@ const Links = {
         S.listing.set(id, L);
       }
       if (!S.notes.has(id)) {
-        const z = unzip(await API.call('getzip', { fileids: L.files['note.json'].fileid }, { binary: true, post: true }));
+        const z = await getFiles([L.files['note.json']], () => 'note.json');
         const metaJ = JSON.parse(u8text(z['note.json'] || new Uint8Array()) || '{}');
         metaJ.id = id;
         S.notes.set(id, deriveRecord(metaJ, '', {}));
@@ -3598,7 +3624,7 @@ const Links = {
     const items = root.metadata.contents || [];
     const files = ['notebooks.json', 'tags.json', 'workspaces.json'].map((n) => items.find((x) => !x.isfolder && x.name === n)).filter(Boolean);
     if (!files.length) return;
-    const z = unzip(await API.call('getzip', { fileids: files.map((f) => f.fileid).join(',') }, { binary: true, post: true }));
+    const z = await getFiles(files);
     const j = (n, d) => { try { return z[n] ? JSON.parse(u8text(z[n])) : d; } catch { return d; } };
     if (!S.notebooks.length) S.notebooks = j('notebooks.json', []);
     if (!S.tags.length) S.tags = j('tags.json', []);
@@ -4037,7 +4063,8 @@ async function openNote(id, opt = {}) {
     if (!L) throw new Error('Die Notiz ist in pCloud nicht mehr vorhanden. Bitte aktualisieren.');
     const LIMIT = 15 * 1048576;
     const want = [L.files['content.html'], ...L.res.filter((f) => f.size <= LIMIT)].filter(Boolean);
-    const z = want.length ? unzip(await API.call('getzip', { fileids: want.map((f) => f.fileid).join(',') }, { binary: true, post: true })) : {};
+    const contentF = L.files['content.html'];
+    const z = await getFiles(want, (f) => (f === contentF ? 'content.html' : f.name.normalize('NFC')), { timeout: 180000 });
     if (seq !== openSeq) return;
     // Dateien den Namen aus der Liste zuordnen (ersatzweise über die Größe)
     const files = new Map();
@@ -4230,7 +4257,7 @@ function renderBody(host, html, ctx) {
   }
 }
 
-/** Anhang als Blob: aus dem bereits geladenen Paket, sonst (große Dateien) einzeln per getzip */
+/** Anhang als Blob: aus dem bereits geladenen Paket, sonst (große Dateien) einzeln nachladen */
 async function getAttachmentBlob(ctx, name) {
   name = String(name).normalize('NFC');
   let u8 = ctx.files.get(name);
@@ -4238,7 +4265,7 @@ async function getAttachmentBlob(ctx, name) {
     const f = ctx.big.get(name) || ctx.resByName?.get(name);
     if (!f) throw new Error('Datei nicht gefunden: ' + name);
     toast('Lade ' + name + ' (' + fmtSize(f.size) + ') …', 60000);
-    const z = unzip(await API.call('getzip', { fileids: String(f.fileid) }, { binary: true, post: true }));
+    const z = await getFiles([f], () => 'datei', { timeout: 600000 });
     u8 = Object.values(z)[0];
     if (!u8) throw new Error('Datei konnte nicht geladen werden.');
     ctx.files.set(name, u8);
@@ -4390,7 +4417,8 @@ function showHelp() {
 function showSettings() {
   const acct = store.get('email', '');
   dialog(`<h2>Einstellungen</h2>
-    <p style="margin:0 0 4px;color:#6b7280;font-size:13px">Angemeldet bei pCloud${acct ? ' als <b>' + esc(acct) + '</b>' : ''} (${esc(API.host || '')}${API.authParam === 'access_token' ? ', über die Freigabe „Notizen (privat)“' : ''}).</p>
+    <p style="margin:0 0 4px;color:#6b7280;font-size:13px">Angemeldet bei pCloud${acct ? ' als <b>' + esc(acct) + '</b>' : ''} über die Freigabe „Notizen (privat)“.</p>
+    <p style="margin:0 0 4px;color:#6b7280;font-size:13px" id="nzstatus">Notizen-Server ${esc(NZ.base().replace(/^https?:\/\//, ''))}: wird geprüft …</p>
     <label for="rootpath">Ordner der Notizen-Ablage in pCloud</label>
     <input type="text" id="rootpath" value="${esc(S.root)}">
     <p style="font-size:13px;color:#6b7280;margin:6px 0 0">${Cache.enabled ? 'Die Notiztexte werden auf diesem Gerät zwischengespeichert; beim Öffnen wird nur Geändertes nachgeladen.' : 'Auf diesem Gerät wird nichts dauerhaft gespeichert; beim nächsten Öffnen werden die Notizen neu geladen.'}</p>
@@ -4400,6 +4428,14 @@ function showSettings() {
     <p style="font-size:12px;color:#9aa1a9;margin:14px 0 0">Notizen Web ${VERSION} · Lesen, Suchen, Bearbeiten, Erfassen (Foto und Dokumentenscanner)</p>`, (ov) => {
     const lo = $('#linkopen', ov);
     if (lo) lo.value = Links.pref();
+    // 1.7.0: Erreichbarkeit und Version des eigenen Servers
+    NZ.ping().then((st) => {
+      const el = $('#nzstatus', ov);
+      if (!el) return;
+      const name = NZ.base().replace(/^https?:\/\//, '');
+      if (st && st.result === 0) el.innerHTML = `Notizen-Server ${esc(name)}: <b style="color:#1e7d32">erreichbar</b> (Version ${esc(st.version || '?')})`;
+      else el.innerHTML = `Notizen-Server ${esc(name)}: <b style="color:#c2382b">nicht erreichbar</b>${st && st.fehler ? ' – ' + esc(st.fehler) : ''}`;
+    });
     $('#saveset', ov).onclick = async () => {
       if (lo) store.set('linkopen', lo.value);
       const v = $('#rootpath', ov).value.trim() || '/Notizen-Ablage';
@@ -4418,22 +4454,9 @@ async function resetData() {
 }
 
 // ---------------------------------------------------------------- An-/Abmeldung
-let tfaState = null;
-async function sendTfa(via) {
-  const info = $('#tfainfo');
-  info.textContent = via === 'sms' ? 'SMS wird gesendet …' : 'Benachrichtigung wird gesendet …';
-  $('#loginerr').textContent = '';
-  try {
-    const to = await pcloudTfaSend(tfaState.host, tfaState.tfaToken, via);
-    info.textContent = via === 'sms' ? `Der Code wurde per SMS gesendet${to ? ' an ' + to : ''}.` : `Der Code wurde als pCloud-Benachrichtigung an Ihre eingeloggten Geräte gesendet${to ? ' (' + to + ')' : ''}.`;
-  } catch (e) { info.textContent = ''; $('#loginerr').textContent = e.message; }
-  $('#tfacode').focus();
-}
 function showLogin(msg) {
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
-  $('#tfabox').classList.add('hidden');
-  $('#pwbox').classList.add('hidden');
   $('#oauthbox').classList.remove('hidden');
   $('#oauthwait').classList.add('hidden');
   $('#oauthconfirm').classList.add('hidden');
@@ -4441,7 +4464,7 @@ function showLogin(msg) {
 }
 async function logout(expired) {
   const auth = API.auth, param = API.authParam;
-  API.auth = null; API.authParam = 'auth';
+  API.auth = null; API.authParam = 'access_token';
   if (auth && !expired) API.call('logout', { [param]: auth }, { noAuth: true, raw: true }).catch(() => {});
   store.del('auth'); store.del('host'); store.del('lastSync'); store.del('authtype');
   await Cache.clear();
@@ -4449,7 +4472,7 @@ async function logout(expired) {
   revokeBlobs();
   showLogin(expired ? 'Die Anmeldung ist abgelaufen. Bitte erneut anmelden.' : 'Abgemeldet.');
 }
-async function afterLogin(host, auth, email, remember, authType = 'auth') {
+async function afterLogin(host, auth, email, remember, authType = 'access_token') {
   API.host = host; API.auth = auth; API.authParam = authType;
   store.set('authtype', authType, remember);
   store.set('remember', remember, true);
@@ -4485,75 +4508,11 @@ async function startApp() {
 
 // ---------------------------------------------------------------- Start
 function bind() {
-  // Anmeldung (1.6.0: über pCloud-Freigabe; Passwort-Anmeldung nur noch als alter Weg)
+  // Anmeldung über pCloud-Freigabe (1.6.0); die Passwort-Anmeldung ist seit 1.7.0 entfernt (pCloud verlangt dort reCAPTCHA)
   $('#oauthbtn').addEventListener('click', () => { $('#loginerr').textContent = ''; OAuth.start($('#remember').checked); });
   $('#oauthpoll').addEventListener('click', (e) => { e.preventDefault(); $('#loginerr').textContent = ''; OAuth.startPoll($('#remember').checked); });
   $('#oauthcancel').addEventListener('click', () => OAuth.cancelPoll());
-  $('#pwshow').addEventListener('click', (e) => { e.preventDefault(); $('#oauthbox').classList.add('hidden'); $('#pwbox').classList.remove('hidden'); $('#loginerr').textContent = ''; setTimeout(() => (store.get('email') ? $('#pw') : $('#email')).focus(), 50); });
-  $('#pwhide').addEventListener('click', () => showLogin());
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && OAuth.poll) OAuth.pollLoop(); });
-  $('#loginform').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const btn = $('#loginbtn');
-    const email = $('#email').value.trim(), remember = $('#remember').checked;
-    let pw = $('#pw').value;
-    if (!email || !pw) { $('#loginerr').textContent = 'Bitte E-Mail-Adresse und Passwort eingeben.'; return; }
-    if (btn.disabled) return;
-    // 1.5.8: eingefügtes Passwort mit Leerzeichen am Anfang oder Ende? (Zeilenumbrüche entfernt das Passwortfeld selbst) Erst nachfragen, nichts senden.
-    if (pw !== pw.trim() && e.submitter?.id !== 'pwkeep') {
-      const box = $('#loginerr'); box.textContent = '';
-      box.append(document.createTextNode('Das Passwort beginnt oder endet mit einem Leerzeichen (passiert leicht beim Einfügen). Es wurde noch nichts an pCloud gesendet.'));
-      const row = document.createElement('div'); row.className = 'pwfix';
-      const b1 = document.createElement('button'); b1.type = 'button'; b1.className = 'btn'; b1.textContent = 'Entfernen und anmelden';
-      b1.onclick = () => { $('#pw').value = pw.trim(); $('#loginform').requestSubmit(); };
-      const b2 = document.createElement('button'); b2.type = 'submit'; b2.id = 'pwkeep'; b2.className = 'btn light'; b2.textContent = 'Unverändert senden';
-      b2.setAttribute('form', 'loginform');
-      row.append(b1, b2); box.append(row);
-      return;
-    }
-    btn.disabled = true; $('#loginerr').textContent = ''; btn.textContent = 'Anmelden …';
-    let failed = false;
-    try {
-      const r = await pcloudLogin(email, pw, remember);
-      if (r.tfaToken) {
-        tfaState = { ...r, remember, recovery: false };
-        $('#pwbox').classList.add('hidden'); $('#tfabox').classList.remove('hidden');
-        $('#tfalabel').textContent = 'Sicherheitscode'; $('#tfarec').textContent = 'Wiederherstellungscode verwenden';
-        $('#tfanotif').classList.toggle('hidden', !r.hasDevices);
-        if (r.hasDevices) sendTfa('notif'); else $('#tfainfo').textContent = 'Geben Sie den Code aus Ihrer Authentifizierungs-App ein oder lassen Sie ihn per SMS senden.';
-        $('#tfacode').focus();
-      } else { $('#pw').value = ''; await afterLogin(r.host, r.auth, r.email, remember); }
-    } catch (err) { $('#loginerr').textContent = err.message; failed = true; }
-    finally {
-      // 1.5.8: nach einer Ablehnung 20 s Pause, damit nicht mehrere Versuche kurz hintereinander bei pCloud ankommen
-      if (failed) {
-        let n = 20;
-        const tick = () => { if (n <= 0) { btn.disabled = false; btn.textContent = 'Anmelden'; return; } btn.textContent = `Erneut möglich in ${n} s`; n--; setTimeout(tick, 1000); };
-        tick();
-      } else { btn.disabled = false; btn.textContent = 'Anmelden'; }
-    }
-  });
-  $('#tfaform').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const btn = $('#tfabtn');
-    btn.disabled = true; $('#loginerr').textContent = '';
-    try {
-      const auth = await pcloudTfa(tfaState.host, tfaState.tfaToken, $('#tfacode').value, $('#tfatrust').checked, tfaState.recovery, tfaState.remember);
-      $('#pw').value = ''; $('#tfacode').value = '';
-      await afterLogin(tfaState.host, auth, tfaState.email, tfaState.remember);
-    } catch (err) { $('#loginerr').textContent = err.message; }
-    finally { btn.disabled = false; }
-  });
-  $('#tfasms').addEventListener('click', (e) => { e.preventDefault(); sendTfa('sms'); });
-  $('#tfanotif').addEventListener('click', (e) => { e.preventDefault(); sendTfa('notif'); });
-  $('#tfarec').addEventListener('click', (e) => {
-    e.preventDefault();
-    tfaState.recovery = !tfaState.recovery;
-    $('#tfalabel').textContent = tfaState.recovery ? 'Wiederherstellungscode' : 'Sicherheitscode';
-    $('#tfarec').textContent = tfaState.recovery ? 'Stattdessen Sicherheitscode eingeben' : 'Wiederherstellungscode verwenden';
-    $('#tfacode').focus();
-  });
-  $('#tfaback').addEventListener('click', () => showLogin());
   // Seitenleiste
   $('#sidebody').addEventListener('click', (e) => {
     const tg = e.target.closest('[data-toggle]');
@@ -4648,6 +4607,8 @@ function init() {
   const qs = new URLSearchParams(location.search);
   if (qs.get('api')) { API.override = qs.get('api'); sessionStorage.setItem('nw.api', JSON.stringify(API.override)); }
   else { try { API.override = JSON.parse(sessionStorage.getItem('nw.api') || 'null'); } catch {} }
+  if (qs.get('nz')) { NZ.override = qs.get('nz'); sessionStorage.setItem('nw.nz', JSON.stringify(NZ.override)); }
+  else { try { NZ.override = JSON.parse(sessionStorage.getItem('nw.nz') || 'null'); } catch {} }
   const oauthRet = OAuth.takeReturn(); // 1.6.0: Rückkehr von der Anmeldeseite von pCloud
   const reading = Reader.take();
   if (reading) { bind(); bindResizer(); Reader.start(reading); return; }
@@ -4655,20 +4616,22 @@ function init() {
   const linked = Links.take();
   bind();
   bindResizer();
-  $('#email').value = store.get('email', '');
   $('#remember').checked = store.get('remember', true);
   // am PC mit „In der Notizen-App öffnen“ gemerkt: gleich weiterreichen
   if (linked && Links.isPc() && Links.pref() === 'app') Links.route(linked);
   // 1.5.9: nicht angemeldet am PC → gleich anbieten, den Link in der Notizen-App zu öffnen (ohne Anmeldung im Browser)
   else if (linked && Links.isPc() && !(store.get('auth') && store.get('host'))) Links.offerApp(linked);
-  const auth = store.get('auth'), host = store.get('host');
+  let auth = store.get('auth'), host = store.get('host');
+  // 1.7.0: Anmeldungen aus der alten Passwort-Anmeldung funktionieren über den Server nicht – neu anmelden
+  const oldLogin = !!(auth && store.get('authtype', 'auth') !== 'access_token');
+  if (oldLogin) { store.del('auth'); store.del('host'); store.del('authtype'); store.del('lastSync'); Cache.clear(); auth = null; }
   if (oauthRet) { showLogin(); OAuth.finish(oauthRet); }
   else if (auth && host) {
-    API.auth = auth; API.host = host; API.authParam = store.get('authtype', 'auth') === 'access_token' ? 'access_token' : 'auth';
+    API.auth = auth; API.host = host; API.authParam = 'access_token';
     Cache.enabled = !!store.get('remember', false) && !!localStorage.getItem('nw.auth');
     startApp();
   } else {
-    showLogin();
+    showLogin(oldLogin ? 'Notizen Web wurde aktualisiert. Bitte einmal über „Mit pCloud anmelden“ neu anmelden.' : '');
     if (shared || Inbox.load().length) toast('Bitte anmelden – danach wird die geteilte Seite gespeichert.', 8000);
     else if (linked && !(Links.isPc() && Links.pref() === 'app')) toast('Bitte anmelden – danach wird ' + (linked.type === 'notebook' ? 'das Notizbuch' : 'die Notiz') + ' geöffnet.', 8000);
   }
@@ -5378,16 +5341,8 @@ const Scanner = (() => {
 
   // ------------------------------------------------------------ Notiz in pCloud anlegen
   async function upload(folderid, name, blob) {
-    const p = new URLSearchParams({ [API.authParam]: API.auth, folderid, nopartial: 1 });
-    const fd = new FormData();
-    fd.append('file', blob, name);
-    let r;
-    try { r = await fetch(API.base() + '/uploadfile?' + p, { method: 'POST', body: fd }); }
-    catch { throw new ApiError(-1, 'Keine Verbindung zu pCloud. Bitte die Internetverbindung prüfen.'); }
-    let j;
-    try { j = await r.json(); } catch { throw new ApiError(r.status || -2, 'Unerwartete Antwort von pCloud beim Hochladen (' + r.status + ').'); }
-    if (j.result) { const e = new ApiError(j.result, j.error || 'Fehler ' + j.result); if (AUTH_ERRORS.has(j.result)) e.auth = true; throw e; }
-    return j.metadata && j.metadata[0];
+    // 1.7.0: über den eigenen Server (NZ.upload → uploadfile bei pCloud)
+    return NZ.upload(folderid, name, blob);
   }
   const mkdir = async (folderid, name) => (await API.call('createfolderifnotexists', { folderid, name }, { post: true })).metadata.folderid;
   async function notesFolder() {
@@ -6025,7 +5980,7 @@ const Editor = (() => {
 
   // ------------------------------------------------------------ Speichern
   async function readNoteJson(fileid) {
-    const z = unzip(await API.call('getzip', { fileids: fileid }, { binary: true, post: true }));
+    const z = await getFiles([{ fileid, name: 'note.json' }], () => 'note.json');
     const k = Object.keys(z).find((n) => n.endsWith('note.json'));
     return k ? JSON.parse(u8text(z[k])) : null;
   }

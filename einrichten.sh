@@ -1,13 +1,16 @@
 #!/bin/bash
 # Einrichtung des Notizen-Vermittlers auf IONOS VPS (Ubuntu 24.04)
-# Version 1.0.0 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+# Version 1.0.1 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+#
+# 1.0.1 (gegenueber 1.0.0): SSH (22) bleibt offen (Anmeldung nur mit Schluessel), Antworten komprimiert
+#        (Caddy encode), Vermittler 1.0.1 (Dateilisten unveraendert durchgereicht, Pakete komprimiert/begrenzt).
 #
 # Was das Skript tut:
 #  1. Systempakete aktualisieren, Zeitzone Europe/Berlin
 #  2. Automatische Sicherheitsupdates mit naechtlichem Neustart (03:30) einschalten
 #  3. Caddy (HTTPS mit Let's-Encrypt-Zertifikat) aus der offiziellen Caddy-Paketquelle
 #  4. Vermittler-Programm nach /opt/notizen-vermittler, Dienst mit automatischem Neustart
-#  5. Firewall: nur HTTP (80) und HTTPS (443) offen, SSH (22) zu
+#  5. Firewall: nur HTTP (80), HTTPS (443) und SSH (22) offen
 #  6. Pruefung und Zusammenfassung
 set -euo pipefail
 
@@ -21,7 +24,7 @@ ok()   { printf '  [OK]   %s\n' "$*"; }
 warn() { printf '  [!!]   %s\n' "$*"; }
 schritt() { printf '\n=== %s ===\n' "$*"; }
 
-schritt "Notizen-Vermittler einrichten (1.0.0), $(date '+%d.%m.%Y %H:%M')"
+schritt "Notizen-Vermittler einrichten (1.0.1), $(date '+%d.%m.%Y %H:%M')"
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausfuehren."; exit 1; }
 . /etc/os-release
 if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then
@@ -67,6 +70,7 @@ apt-get -y -q install caddy
 cat > /etc/caddy/Caddyfile <<EOF
 # Notizen-Vermittler - HTTPS fuer $DOMAIN (Zertifikat automatisch von Let's Encrypt)
 $DOMAIN {
+	encode zstd gzip
 	reverse_proxy 127.0.0.1:$PORT {
 		flush_interval -1
 	}
@@ -80,7 +84,7 @@ schritt "4. Vermittler-Programm"
 mkdir -p "$ZIEL"
 cat > "$ZIEL/vermittler.py" <<'PYEOF'
 #!/usr/bin/env python3
-# notizen-vermittler 1.0.0 – reicht pCloud-Aufrufe von Notizen Web durch.
+# notizen-vermittler 1.0.1 – reicht pCloud-Aufrufe von Notizen Web durch.
 #
 # Warum: pCloud bindet Download-Links an die IP-Adresse dessen, der sie anfordert.
 # Dieser Dienst laeuft auf einem Server mit fester Adresse und holt Link und Datei
@@ -97,11 +101,16 @@ cat > "$ZIEL/vermittler.py" <<'PYEOF'
 #  GET  /status                         Lebenszeichen (ohne Schluessel)
 #  GET  /api/<methode>?...              einfache pCloud-Methoden (Freigabeliste)
 #  GET  /datei?fileid=123               Dateiinhalt (getfilelink + Download serverseitig)
-#  GET  /paket?fileids=1,2,3            mehrere Dateien als ZIP (Eintragsname = fileid)
+#  GET  /paket?fileids=1,2,3[&z=1]      mehrere Dateien als ZIP (Eintragsname = fileid; z=1: komprimiert)
+#
+# 1.0.1: /api-Antworten unveraendert durchgereicht (grosse Dateilisten ohne Umwandlung),
+#        /paket mit Gesamtgrenze und wahlweise komprimiert.
 #  POST /hochladen?folderid=1&filename=a.txt   Rumpf = Dateiinhalt -> uploadfile
 
+import io
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -113,7 +122,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 ORIGIN = os.environ.get("NZ_ORIGIN", "https://hk-notizen.github.io")
 API = os.environ.get("NZ_API", "https://eapi.pcloud.com")
 DL_SCHEME = os.environ.get("NZ_DL_SCHEME", "https")      # nur fuer lokale Tests aenderbar
@@ -123,7 +132,9 @@ TIMEOUT = 60
 MAX_UPLOAD = 1024 * 1024 * 1024        # 1 GB je Datei
 PAKET_MAX_DATEIEN = 200
 PAKET_MAX_GROESSE = 25 * 1024 * 1024   # groessere Dateien einzeln ueber /datei holen
+PAKET_MAX_GESAMT = 48 * 1024 * 1024   # Summe je Paket (Speicherschutz); Rest -> _fehlend "spaeter"
 PAKET_PARALLEL = 6
+RESULT = re.compile(rb'"result"\s*:\s*(\d+)')
 CHUNK = 64 * 1024
 
 ERLAUBT = {
@@ -154,6 +165,23 @@ def pcloud(methode, params, token):
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise Fehler(502, 9010, "pCloud-API antwortet mit HTTP %d" % e.code)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Fehler(502, 9011, "pCloud-API nicht erreichbar: %s" % type(e).__name__)
+
+
+def pcloud_roh(methode, params, token):
+    """POST an die pCloud-API, Antwort unveraendert als (bytes, Content-Type)."""
+    daten = dict(params)
+    daten["access_token"] = token
+    body = urllib.parse.urlencode(daten).encode()
+    req = urllib.request.Request(API + "/" + methode, data=body, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded",
+                                          "User-Agent": "notizen-vermittler/" + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return r.read(), (r.headers.get("Content-Type") or "application/json; charset=utf-8")
     except urllib.error.HTTPError as e:
         raise Fehler(502, 9010, "pCloud-API antwortet mit HTTP %d" % e.code)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -223,6 +251,21 @@ class Handler(BaseHTTPRequestHandler):
             with ZLOCK:
                 ZAEHLER["fehler"] += 1
 
+    def antwort_roh(self, daten, ctype):
+        """pCloud-Antwort unveraendert weitergeben (nur Fehler zaehlen)."""
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", ctype if "json" in ctype else "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(daten)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(daten)
+        self.protokoll(200)
+        m = RESULT.search(daten[:400])
+        if not m or m.group(1) != b"0":
+            with ZLOCK:
+                ZAEHLER["fehler"] += 1
+
     def schluessel(self):
         if self.headers.get("Origin") != ORIGIN:
             raise Fehler(403, 9001, "Herkunft nicht erlaubt")
@@ -266,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m not in ERLAUBT:
                     raise Fehler(403, 9005, "Methode nicht erlaubt")
                 p.pop("access_token", None)
-                return self.antwort_json(pcloud(m, p, token))
+                return self.antwort_roh(*pcloud_roh(m, p, token))
             if pfad == "/datei":
                 return self.datei(p, token)
             if pfad == "/paket":
@@ -296,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
                 rumpf = self.rfile.read(laenge).decode("utf-8", "replace") if laenge else ""
                 p.update(dict(urllib.parse.parse_qsl(rumpf, keep_blank_values=True)))
                 p.pop("access_token", None)
-                return self.antwort_json(pcloud(m, p, token))
+                return self.antwort_roh(*pcloud_roh(m, p, token))
             raise Fehler(404, 9006, "Unbekannter Pfad")
         except Fehler as f:
             self.fehler(f)
@@ -349,6 +392,16 @@ class Handler(BaseHTTPRequestHandler):
         if len(ids) > PAKET_MAX_DATEIEN:
             raise Fehler(400, 9008, "Hoechstens %d Dateien je Paket" % PAKET_MAX_DATEIEN)
         ids = list(dict.fromkeys(ids))
+        komprimiert = p.get("z") == "1"
+        summe = [0]
+        slock = threading.Lock()
+
+        def reserviere(n):
+            with slock:
+                if summe[0] + n > PAKET_MAX_GESAMT:
+                    return False
+                summe[0] += n
+                return True
 
         def hole(fid):
             try:
@@ -357,9 +410,13 @@ class Handler(BaseHTTPRequestHandler):
                     laenge = int(r.headers.get("Content-Length") or 0)
                     if laenge > PAKET_MAX_GROESSE:
                         return fid, None, "zu gross"
+                    if not reserviere(laenge):
+                        return fid, None, "spaeter"
                     daten = r.read(PAKET_MAX_GROESSE + 1)
                     if len(daten) > PAKET_MAX_GROESSE:
                         return fid, None, "zu gross"
+                    if len(daten) > laenge and not reserviere(len(daten) - laenge):
+                        return fid, None, "spaeter"
                     return fid, daten, None
             except Fehler as f:
                 return fid, None, "%s %s" % (f.result, f.text)
@@ -368,12 +425,13 @@ class Handler(BaseHTTPRequestHandler):
             ergebnisse = list(ex.map(hole, ids))
         fehlend = {fid: grund for fid, daten, grund in ergebnisse if daten is None}
 
-        import io
         puffer = io.BytesIO()
-        with zipfile.ZipFile(puffer, "w", zipfile.ZIP_STORED) as z:
+        art = zipfile.ZIP_DEFLATED if komprimiert else zipfile.ZIP_STORED
+        with zipfile.ZipFile(puffer, "w", art) as z:
             for fid, daten, _ in ergebnisse:
                 if daten is not None:
-                    z.writestr(fid, daten)
+                    z.writestr(zipfile.ZipInfo(fid, (1980, 1, 1, 0, 0, 0)), daten, compress_type=art,
+                               compresslevel=6 if komprimiert else None)
             z.writestr("_fehlend.json", json.dumps(fehlend))
         inhalt = puffer.getvalue()
         self.send_response(200)
@@ -491,8 +549,9 @@ ufw default allow outgoing >/dev/null
 ufw allow 80/tcp >/dev/null
 ufw allow 443/tcp >/dev/null
 ufw allow 443/udp >/dev/null
+ufw allow 22/tcp >/dev/null
 ufw --force enable >/dev/null
-ok "Nur 80 und 443 offen, SSH (22) geschlossen - Zugang nur ueber die IONOS-Remotekonsole"
+ok "Offen: 80, 443 und 22 (SSH, Anmeldung nur mit Schluessel)"
 
 schritt "6. Pruefung"
 systemctl restart caddy
