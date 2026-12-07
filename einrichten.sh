@@ -1,6 +1,8 @@
 #!/bin/bash
 # Einrichtung des Notizen-Vermittlers auf IONOS VPS (Ubuntu 24.04)
-# Version 1.0.1 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+# Version 1.0.2 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+#
+# 1.0.2: Vermittler 1.0.2 (haengende pCloud-Downloads nach 20 s abbrechen und wiederholen).
 #
 # 1.0.1 (gegenueber 1.0.0): SSH (22) bleibt offen (Anmeldung nur mit Schluessel), Antworten komprimiert
 #        (Caddy encode), Vermittler 1.0.1 (Dateilisten unveraendert durchgereicht, Pakete komprimiert/begrenzt).
@@ -24,7 +26,7 @@ ok()   { printf '  [OK]   %s\n' "$*"; }
 warn() { printf '  [!!]   %s\n' "$*"; }
 schritt() { printf '\n=== %s ===\n' "$*"; }
 
-schritt "Notizen-Vermittler einrichten (1.0.1), $(date '+%d.%m.%Y %H:%M')"
+schritt "Notizen-Vermittler einrichten (1.0.2), $(date '+%d.%m.%Y %H:%M')"
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausfuehren."; exit 1; }
 . /etc/os-release
 if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then
@@ -84,7 +86,7 @@ schritt "4. Vermittler-Programm"
 mkdir -p "$ZIEL"
 cat > "$ZIEL/vermittler.py" <<'PYEOF'
 #!/usr/bin/env python3
-# notizen-vermittler 1.0.1 – reicht pCloud-Aufrufe von Notizen Web durch.
+# notizen-vermittler 1.0.2 – reicht pCloud-Aufrufe von Notizen Web durch.
 #
 # Warum: pCloud bindet Download-Links an die IP-Adresse dessen, der sie anfordert.
 # Dieser Dienst laeuft auf einem Server mit fester Adresse und holt Link und Datei
@@ -105,8 +107,11 @@ cat > "$ZIEL/vermittler.py" <<'PYEOF'
 #
 # 1.0.1: /api-Antworten unveraendert durchgereicht (grosse Dateilisten ohne Umwandlung),
 #        /paket mit Gesamtgrenze und wahlweise komprimiert.
+# 1.0.2: haengende Downloads nach DL_TIMEOUT (20 s) abbrechen und mit neuem Link wiederholen,
+#        auch Haenger mitten im Lesen; Zaehler fuer Haenger/Wiederholungen in /status.
 #  POST /hochladen?folderid=1&filename=a.txt   Rumpf = Dateiinhalt -> uploadfile
 
+import http.client
 import io
 import json
 import os
@@ -122,13 +127,15 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 ORIGIN = os.environ.get("NZ_ORIGIN", "https://hk-notizen.github.io")
 API = os.environ.get("NZ_API", "https://eapi.pcloud.com")
 DL_SCHEME = os.environ.get("NZ_DL_SCHEME", "https")      # nur fuer lokale Tests aenderbar
 HOST = os.environ.get("NZ_HOST", "127.0.0.1")
 PORT = int(os.environ.get("NZ_PORT", "8787"))
 TIMEOUT = 60
+DL_TIMEOUT = int(os.environ.get("NZ_DL_TIMEOUT", "20"))   # je Verbindungsaufbau/Lesevorgang bei Downloads
+LINK_TIMEOUT = int(os.environ.get("NZ_LINK_TIMEOUT", "20")) # getfilelink
 MAX_UPLOAD = 1024 * 1024 * 1024        # 1 GB je Datei
 PAKET_MAX_DATEIEN = 200
 PAKET_MAX_GROESSE = 25 * 1024 * 1024   # groessere Dateien einzeln ueber /datei holen
@@ -144,7 +151,7 @@ ERLAUBT = {
 }
 
 START = time.time()
-ZAEHLER = {"anfragen": 0, "fehler": 0}
+ZAEHLER = {"anfragen": 0, "fehler": 0, "haenger": 0, "wiederholungen": 0}
 ZLOCK = threading.Lock()
 
 
@@ -154,7 +161,12 @@ class Fehler(Exception):
         self.status, self.result, self.text, self.extra = status, result, text, extra or {}
 
 
-def pcloud(methode, params, token):
+def zaehle(name, n=1):
+    with ZLOCK:
+        ZAEHLER[name] += n
+
+
+def pcloud(methode, params, token, timeout=TIMEOUT):
     """POST an die pCloud-API, Antwort als dict."""
     daten = dict(params)
     daten["access_token"] = token
@@ -163,7 +175,7 @@ def pcloud(methode, params, token):
                                  headers={"Content-Type": "application/x-www-form-urlencoded",
                                           "User-Agent": "notizen-vermittler/" + VERSION})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise Fehler(502, 9010, "pCloud-API antwortet mit HTTP %d" % e.code)
@@ -189,10 +201,20 @@ def pcloud_roh(methode, params, token):
 
 
 def oeffne_datei(fileid, token, versuche=3):
-    """Holt Download-Link und oeffnet die Datei. Gibt (antwort, versuch, speicherserver) zurueck."""
+    """Holt Download-Link und oeffnet die Datei. Gibt (antwort, versuch, speicherserver) zurueck.
+    1.0.2: kurze Zeitlimits (DL_TIMEOUT/LINK_TIMEOUT); haengt etwas, gibt es einen neuen Link."""
     letzter = None
     for versuch in range(1, versuche + 1):
-        link = pcloud("getfilelink", {"fileid": fileid, "forcedownload": "1"}, token)
+        if versuch > 1:
+            zaehle("wiederholungen")
+        try:
+            link = pcloud("getfilelink", {"fileid": fileid, "forcedownload": "1"}, token, timeout=LINK_TIMEOUT)
+        except Fehler as f:
+            if f.result == 9011:          # pCloud-API haengt/nicht erreichbar: neuer Versuch
+                zaehle("haenger")
+                letzter = "getfilelink " + f.text
+                continue
+            raise
         if link.get("result") != 0:
             raise Fehler(200, link.get("result", 9012), link.get("error", "getfilelink fehlgeschlagen"),
                          {"pcloud": True})
@@ -200,12 +222,45 @@ def oeffne_datei(fileid, token, versuche=3):
             url = "%s://%s%s" % (DL_SCHEME, host, link.get("path", ""))
             req = urllib.request.Request(url, headers={"User-Agent": "notizen-vermittler/" + VERSION})
             try:
-                return urllib.request.urlopen(req, timeout=TIMEOUT), versuch, host.split(".")[0][:20]
+                return urllib.request.urlopen(req, timeout=DL_TIMEOUT), versuch, host.split(".")[0][:20]
             except urllib.error.HTTPError as e:
                 letzter = e.code
                 e.close()
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 letzter = type(e).__name__
+                if "timed out" in str(e) or isinstance(e, TimeoutError):
+                    zaehle("haenger")
+    raise Fehler(502, 9004, "Download gescheitert", {"letzter_status": letzter})
+
+
+def lies_datei(fileid, token, pruefe=None, versuche=3):
+    """Datei vollstaendig lesen. Haengt das Lesen (DL_TIMEOUT) oder bricht es ab, neuer Link und neuer
+    Versuch. pruefe(laenge) kann einen Grund zurueckgeben (z. B. "zu gross"), dann (None, grund).
+    Gibt (daten, None) zurueck."""
+    letzter = None
+    for versuch in range(1, versuche + 1):
+        if versuch > 1:
+            zaehle("wiederholungen")
+        try:
+            r, _, _ = oeffne_datei(fileid, token)
+        except Fehler as f:
+            if f.result == 9004:
+                letzter = f.extra.get("letzter_status")
+                continue
+            raise
+        try:
+            with r:
+                laenge = int(r.headers.get("Content-Length") or 0)
+                grund = pruefe(laenge) if pruefe else None
+                if grund:
+                    return None, grund
+                daten = r.read(PAKET_MAX_GROESSE + 1)
+                if laenge and len(daten) < laenge:
+                    raise http.client.IncompleteRead(daten, laenge - len(daten))
+                return daten, None
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            letzter = type(e).__name__
+            zaehle("haenger")
     raise Fehler(502, 9004, "Download gescheitert", {"letzter_status": letzter})
 
 
@@ -300,6 +355,7 @@ class Handler(BaseHTTPRequestHandler):
                     "dienst": "notizen-vermittler", "version": VERSION, "result": 0,
                     "laufzeit_s": int(time.time() - START),
                     "anfragen": ZAEHLER["anfragen"], "fehler": ZAEHLER["fehler"],
+                    "haenger": ZAEHLER["haenger"], "wiederholungen": ZAEHLER["wiederholungen"],
                     "python": sys.version.split()[0],
                 })
             token = self.schluessel()
@@ -366,22 +422,50 @@ class Handler(BaseHTTPRequestHandler):
         if not fileid.isdigit():
             raise Fehler(400, 9003, "fileid fehlt")
         r, versuch, speicher = oeffne_datei(fileid, token)
-        with r:
-            self.send_response(200)
-            self.cors()
-            self.send_header("Content-Type", r.headers.get("Content-Type") or "application/octet-stream")
-            laenge = r.headers.get("Content-Length")
-            if laenge:
-                self.send_header("Content-Length", laenge)
-            self.send_header("X-Versuch", str(versuch))
-            self.send_header("X-Speicher", speicher)
-            self.end_headers()
-            if self.command != "HEAD":
-                while True:
-                    block = r.read(CHUNK)
-                    if not block:
-                        break
-                    self.wfile.write(block)
+        laenge = r.headers.get("Content-Length")
+        ctype = r.headers.get("Content-Type") or "application/octet-stream"
+        daten = None
+        if laenge and laenge.isdigit() and int(laenge) <= PAKET_MAX_GROESSE:
+            # 1.0.2: kleinere Dateien erst vollstaendig lesen – haengt es, neuer Versuch, bevor etwas gesendet ist
+            try:
+                with r:
+                    daten = r.read(int(laenge) + 1)
+                if len(daten) != int(laenge):
+                    raise http.client.IncompleteRead(daten, int(laenge) - len(daten))
+            except (TimeoutError, OSError, http.client.HTTPException):
+                zaehle("haenger")
+                daten, _ = lies_datei(fileid, token)
+                versuch += 1
+            r = None
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", ctype)
+        if daten is not None:
+            self.send_header("Content-Length", str(len(daten)))
+        elif laenge:
+            self.send_header("Content-Length", laenge)
+        self.send_header("X-Versuch", str(versuch))
+        self.send_header("X-Speicher", speicher)
+        self.end_headers()
+        if self.command == "HEAD":
+            if r is not None:
+                r.close()
+        elif daten is not None:
+            self.wfile.write(daten)
+        else:
+            try:
+                with r:
+                    while True:
+                        block = r.read(CHUNK)
+                        if not block:
+                            break
+                        self.wfile.write(block)
+            except (TimeoutError, http.client.HTTPException):
+                # Haenger mitten in einer grossen Datei: Verbindung abbrechen, Notizen Web wiederholt
+                zaehle("haenger")
+                self.close_connection = True
+                self.protokoll("haenger")
+                return
         self.protokoll(200)
 
     # /paket?fileids=1,2,3  -> ZIP, Eintragsname = fileid; Fehlschlaege in "_fehlend.json"
@@ -404,22 +488,28 @@ class Handler(BaseHTTPRequestHandler):
                 return True
 
         def hole(fid):
+            reserviert = [0]
+
+            def pruefe(laenge):
+                if laenge > PAKET_MAX_GROESSE:
+                    return "zu gross"
+                if not reserviere(laenge):
+                    return "spaeter"
+                reserviert[0] = laenge
+                return None
             try:
-                r, _, _ = oeffne_datei(fid, token)
-                with r:
-                    laenge = int(r.headers.get("Content-Length") or 0)
-                    if laenge > PAKET_MAX_GROESSE:
-                        return fid, None, "zu gross"
-                    if not reserviere(laenge):
-                        return fid, None, "spaeter"
-                    daten = r.read(PAKET_MAX_GROESSE + 1)
-                    if len(daten) > PAKET_MAX_GROESSE:
-                        return fid, None, "zu gross"
-                    if len(daten) > laenge and not reserviere(len(daten) - laenge):
-                        return fid, None, "spaeter"
-                    return fid, daten, None
+                daten, grund = lies_datei(fid, token, pruefe)
+                if grund:
+                    return fid, None, grund
+                if len(daten) > PAKET_MAX_GROESSE:
+                    return fid, None, "zu gross"
+                if len(daten) > reserviert[0] and not reserviere(len(daten) - reserviert[0]):
+                    return fid, None, "spaeter"
+                return fid, daten, None
             except Fehler as f:
                 return fid, None, "%s %s" % (f.result, f.text)
+            except Exception as e:  # nie das ganze Paket scheitern lassen
+                return fid, None, "spaeter " + type(e).__name__
 
         with ThreadPoolExecutor(max_workers=PAKET_PARALLEL) as ex:
             ergebnisse = list(ex.map(hole, ids))
