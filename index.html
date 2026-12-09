@@ -309,6 +309,21 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .ob-item .ob-b{display:flex;gap:6px;flex-wrap:wrap}
 .ob-item .btn{padding:5px 10px;font-size:13px}
 .btn.danger{color:#c2382b}
+
+/* 1.8.2: Notizbuch-Zeile mit „Verschieben“ und Auswahl des Ziel-Notizbuchs */
+.nb-line{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--m);margin:0 0 10px}
+.nb-line .nb-name{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
+.nb-line i{font-style:normal;color:#b45309}
+.nb-move{flex:none;border:1px solid #cfd4d9;background:#fff;border-radius:8px;padding:5px 12px;font-size:14px;color:var(--accent);font-weight:600;cursor:pointer}
+.mv-q{font-size:16px!important}
+.mv-list{max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:8px;-webkit-overflow-scrolling:touch}
+.mv-item{padding:11px 12px;border-bottom:1px solid var(--line);cursor:pointer;font-size:15px}
+.mv-item:last-child{border-bottom:0}
+.mv-item small{display:block;color:var(--m);font-size:12px}
+.mv-item.cur{color:var(--m);cursor:default}
+.mv-item.cur small{display:inline}
+.mv-item:not(.cur):active,.mv-item:not(.cur):hover{background:#eef6f1}
+.mv-none{padding:12px;color:var(--m);font-size:14px}
 </style>
 </head>
 <body>
@@ -2391,7 +2406,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3887,6 +3902,25 @@ function nbPath(nb) {
   if (nb.wsHome) return (w ? w.name : 'Arbeitsbereich') + ' › ohne Notizbuch';
   return (w ? w.name + ' › ' : '') + (nb.stack ? nb.stack + ' › ' : '') + nb.name;
 }
+/** 1.8.2: Zeile „📁 Notizbuch · Verschieben“ in der Notizansicht (nicht im Papierkorb, nicht bei Lesefreigaben) */
+function nbLine(id, rec, nb) {
+  if (Reader.code || rec.trashed || !API.auth) return '';
+  const pend = typeof Outbox !== 'undefined' ? (Outbox.pendingMove(id) || Outbox.pendingEdit(id)) : null;
+  const to = pend && pend.notebookId !== rec.notebookId ? S.notebooks.find((b) => b.id === pend.notebookId) : null;
+  return `<div class="nb-line"><span class="nb-ico" aria-hidden="true">📁</span><span class="nb-name">${esc(nbPath(nb) || 'ohne Notizbuch')}${to ? ` <i>(wird verschoben nach „${esc(nbShort(to))}“ – wartet auf das Speichern)</i>` : ''}</span><button class="nb-move" type="button" id="movebtn" title="Notiz in ein anderes Notizbuch verschieben">Verschieben</button></div>`;
+}
+/** 1.8.2: Notizbuch-Zeile und Pfad oben neu anzeigen, ohne die Notiz neu zu laden (geht auch ohne Verbindung) */
+function refreshNbLine(id) {
+  if (S.current !== id) return;
+  const rec = S.notes.get(id), el = $('#notehost .nb-line');
+  if (!rec) return;
+  const nb = S.notebooks.find((b) => b.id === rec.notebookId);
+  if (!Reader.code) $('#crumb').textContent = nbPath(nb);
+  if (!el) return;
+  const t = document.createElement('div');
+  t.innerHTML = nbLine(id, rec, nb);
+  if (t.firstElementChild) { el.replaceWith(t.firstElementChild); $('#movebtn')?.addEventListener('click', () => Editor.moveDialog(id)); }
+}
 function nbShort(nb) { if (!nb) return ''; if (nb.wsHome) { const w = Ws.ofNb(nb); return (w ? w.name : 'Arbeitsbereich') + ' (ohne Notizbuch)'; } return nb.name; }
 
 function renderSide() {
@@ -4068,11 +4102,13 @@ async function openNote(id, opt = {}) {
   $('#notehost').innerHTML = `<div class="view-inner">
     <h1 class="title">${hlTitle}</h1>
     <div class="meta-line"><span>Geändert ${fmtDateTime(rec.updated)}</span><span>Erstellt ${fmtDateTime(rec.created)}</span>${rec.author ? `<span>Autor: ${esc(rec.author)}</span>` : ''}${mail}${src}</div>
+    ${nbLine(id, rec, nb)}
     ${tags.length ? `<div class="tags">${tags.map((t) => `<span class="tag" data-tag="${esc(t.id)}">#${esc(t.name)}</span>`).join('')}</div>` : ''}
     ${rec.trashed ? `<div class="trash-hint">Diese Notiz liegt im Papierkorb (seit ${fmtDate(rec.trashed)}).</div>` : ''}
     <div class="body-host"><div class="loading">Inhalt wird aus pCloud geladen …</div></div></div>`;
   $('#noview').classList.add('hidden');
   $('#notehost').classList.remove('hidden');
+  $('#movebtn')?.addEventListener('click', () => Editor.moveDialog(id)); // 1.8.2
   scroller.scrollTop = keepTop;
   try {
     let L = S.listing.get(id);
@@ -5714,7 +5750,8 @@ const Editor = (() => {
     // 1.8.0: wartet für diese Notiz noch eine Änderung auf das Speichern, daran weiterarbeiten (Ausgangsbasis bleibt)
     const pend = Outbox.pendingEdit(d.id);
     if (pend) { build({ id: d.id, isNew: false, title: pend.title, notebookId: pend.notebookId, html: pend.html, urlFor: d.urlFor, base: { ...pend.base }, job: pend }); return; }
-    build({ id: d.id, isNew: false, title: rec.title || '', notebookId: rec.notebookId, html: d.html, urlFor: d.urlFor,
+    const mv = Outbox.pendingMove(d.id); // 1.8.2: wartendes Verschieben – Ziel-Notizbuch übernehmen
+    build({ id: d.id, isNew: false, title: rec.title || '', notebookId: mv ? mv.notebookId : rec.notebookId, html: d.html, urlFor: d.urlFor,
       base: { content: fsig(L.files['content.html']), note: fsig(L.files['note.json']), folderid: L.folderid } });
   }
   /** 1.8.0: noch nicht gespeicherte neue Textnotiz aus dem Ausgang weiter bearbeiten */
@@ -6075,6 +6112,7 @@ const Editor = (() => {
     st.saving = true;
     q('#edsave').disabled = true;
     busy('Wird gespeichert …');
+    if (!st.isNew) { const mv = Outbox.pendingMove(st.id); if (mv) await Outbox.del(mv.key); } // 1.8.2
     let r = null, err = null;
     if (navigator.onLine === false) err = new ApiError(-1, 'Keine Internetverbindung.');
     else { try { r = await Outbox.run(job); } catch (e) { console.error(e); err = e; } }
@@ -6110,7 +6148,85 @@ const Editor = (() => {
     save({ trash: true });
   }
 
-  return { open, openNew, openJob, close, _st: st, _serialize: () => serialize() };
+  // ------------------------------------------------------------ 1.8.2: Notiz verschieben (ohne Bearbeiten)
+  /** Auswahl des Ziel-Notizbuchs: Suchfeld und Liste aller Notizbücher; Tippen auf einen Eintrag verschiebt sofort */
+  function moveDialog(id) {
+    const rec = S.notes.get(id);
+    if (!rec) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    if (rec.trashed) { toast('Notizen im Papierkorb können nicht verschoben werden.'); return; }
+    const pend = Outbox.pendingMove(id) || Outbox.pendingEdit(id);
+    const cur = pend ? pend.notebookId : rec.notebookId;
+    const all = [...(S.notebooks || [])].sort((a, b) => nbPath(a).localeCompare(nbPath(b), 'de'));
+    const ov = dialog(`<h2>Notiz verschieben</h2>
+      <p style="margin:0 0 8px;font-size:14px">„${esc(rec.title || 'Ohne Titel')}“ in ein anderes Notizbuch verschieben:</p>
+      <input type="text" id="mvq" class="mv-q" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Notizbuch suchen …">
+      <div class="mv-list" id="mvlist"></div>
+      <div class="row"><button class="btn light" data-close>Abbrechen</button></div>`, (ov) => {
+      const inp = $('#mvq', ov), box = $('#mvlist', ov);
+      let items = [];
+      const draw = () => {
+        const f = fold(inp.value.trim());
+        items = f ? all.filter((n) => fold(nbPath(n)).includes(f)) : all;
+        box.innerHTML = items.length ? items.map((n) => `<div class="mv-item${n.id === cur ? ' cur' : ''}" data-id="${esc(n.id)}">${n.stack || Ws.ofNb(n) ? `<small>${esc(nbPath(n).slice(0, nbPath(n).length - n.name.length))}</small>` : ''}${esc(n.wsHome ? nbPath(n) : n.name)}${n.id === cur ? ' <small>(aktuell)</small>' : ''}</div>`).join('')
+          : '<div class="mv-none">Kein Notizbuch gefunden. Neue Notizbücher bitte in der PC-App anlegen.</div>';
+      };
+      draw();
+      inp.addEventListener('input', draw);
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); const n = items.find((x) => x.id !== cur); if (n) { ov.remove(); move(id, n.id); } } });
+      box.addEventListener('click', (e) => {
+        const it = e.target.closest('.mv-item');
+        if (!it) return;
+        if (it.dataset.id === cur) { toast('Die Notiz liegt bereits in diesem Notizbuch.'); return; }
+        ov.remove();
+        move(id, it.dataset.id);
+      });
+      if (!isMobile()) setTimeout(() => inp.focus(), 50); // am iPhone nicht: die Tastatur würde die Liste verdecken
+    });
+    ov.querySelector('.dialog').classList.add('mv-dialog');
+  }
+  /** Verschieben ausführen: direkt zu pCloud, ohne Verbindung über den Ausgang (wird automatisch nachgeholt) */
+  async function move(id, nbId) {
+    const rec = S.notes.get(id), L = S.listing.get(id);
+    if (!rec || !L) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    const nb = S.notebooks.find((b) => b.id === nbId);
+    const name = nbShort(nb) || 'Notizbuch';
+    // wartet noch eine Bearbeitung dieser Notiz: dort das Notizbuch ändern (sonst würde sie das Verschieben wieder aufheben)
+    const pend = Outbox.pendingEdit(id);
+    if (pend) {
+      pend.notebookId = nbId;
+      await Outbox.put(pend);
+      toast(`Wird zusammen mit der wartenden Änderung nach „${name}“ verschoben.`, 6000);
+      refreshNbLine(id);
+      Outbox.flush();
+      return;
+    }
+    const old = Outbox.pendingMove(id);
+    const job = { key: 'm-' + id, kind: 'move', id, folderid: L.folderid, title: rec.title || '', notebookId: nbId, created: old ? old.created : Date.now() };
+    if (nbId === rec.notebookId) { // zurück an den alten Platz, solange noch nichts übertragen ist
+      if (old) { await Outbox.del(old.key); toast(`Liegt weiter in „${name}“.`); refreshNbLine(id); }
+      return;
+    }
+    toast(`Wird nach „${name}“ verschoben …`, 20000);
+    let r = null, err = null;
+    if (navigator.onLine === false) err = new ApiError(-1, 'Keine Internetverbindung.');
+    else { try { r = await Outbox.run(job); } catch (e) { console.error(e); err = e; } }
+    if (r) {
+      if (old) await Outbox.del(old.key);
+      toast(r.msg, 4000);
+      await syncFresh();
+      refreshNbLine(id);
+      return;
+    }
+    job.lastError = err.message; job.lastTry = Date.now();
+    const kept = await Outbox.put(job);
+    if (!kept) toast('Verschieben fehlgeschlagen (' + err.message + ') und der Gerätespeicher ist nicht verfügbar. Bitte später erneut versuchen.', 10000);
+    else if (err.auth) toast('Die Anmeldung bei pCloud ist abgelaufen. Das Verschieben ist auf diesem Gerät gespeichert und wird nach der nächsten Anmeldung übertragen.', 10000);
+    else toast('Gerade keine Verbindung zu pCloud. Das Verschieben ist auf diesem Gerät gespeichert und wird automatisch übertragen.', 7000);
+    refreshNbLine(id);
+    if (err.auth) setTimeout(() => logout(true), 4000);
+  }
+
+  return { open, openNew, openJob, close, moveDialog, move, _st: st, _serialize: () => serialize() };
 })();
 
 // ---------------------------------------------------------------- 1.8.0: Speichern ohne Netz („Ausgang“)
@@ -6168,6 +6284,7 @@ const Outbox = (() => {
     render();
   }
   const pendingEdit = (id) => list().find((j) => j.kind === 'edit' && j.id === id) || null;
+  const pendingMove = (id) => list().find((j) => j.kind === 'move' && j.id === id) || null; // 1.8.2
   const isNetErr = (e) => navigator.onLine === false || e.code === -1 || e.code === -4 || /fetch|network|load failed/i.test(e.message || '');
   const device = () => (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : 'Browser');
 
@@ -6201,6 +6318,21 @@ const Outbox = (() => {
   }
   async function run(job, progress) {
     if (job.kind === 'new') return { id: await createNote(job, job.newId, job.title, progress), msg: 'Gespeichert' };
+    if (job.kind === 'move') {
+      // 1.8.2: nur das Notizbuch in note.json ändern (Inhalt und Änderungsdatum bleiben wie beim Verschieben in der PC-App);
+      // die aktuelle note.json wird frisch gelesen – Änderungen von anderen Geräten gehen dabei nicht verloren
+      let files = null;
+      try { files = await filesOf(job.folderid); } catch (e) { if (e.code === 2005) return { id: job.id, msg: 'Die Notiz „' + (job.title || 'Ohne Titel') + '“ wurde inzwischen gelöscht – nichts verschoben.' }; throw e; }
+      if (!files['note.json']) return { id: job.id, msg: 'Die Notiz „' + (job.title || 'Ohne Titel') + '“ wurde inzwischen gelöscht – nichts verschoben.' };
+      const meta = await readNoteJson(files['note.json'].fileid);
+      if (!meta) throw new Error('note.json konnte nicht gelesen werden.');
+      const nb = S.notebooks.find((b) => b.id === job.notebookId);
+      if (meta.notebookId !== job.notebookId) {
+        meta.notebookId = job.notebookId;
+        await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
+      }
+      return { id: job.id, msg: 'Verschoben nach „' + (nbShort(nb) || 'Notizbuch') + '“' };
+    }
     // bestehende Notiz: hat sie sich seit Beginn der Bearbeitung anderswo geändert?
     let files = null, gone = false;
     try { files = await filesOf(job.folderid); } catch (e) { if (e.code === 2005) gone = true; else throw e; }
@@ -6256,7 +6388,7 @@ const Outbox = (() => {
     } finally { busy = false; render(); }
     if (err && err.auth) { toast('Die Anmeldung bei pCloud ist abgelaufen. Wartende Änderungen bleiben auf diesem Gerät und werden nach der Anmeldung übertragen.', 9000); logout(true); return; }
     if (done.length) {
-      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben');
+      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben' && !d.msg.startsWith('Verschoben nach'));
       toast(special ? special.msg : done.length === 1 ? 'Wartende Änderung wurde bei pCloud gespeichert.' : `${done.length} wartende Änderungen wurden bei pCloud gespeichert.`, special ? 10000 : 4000);
       await syncFresh();
       if (done.length === 1 && S.notes.has(done[0].id) && (!isMobile() || document.body.classList.contains('show-note'))) openNote(done[0].id, { noHistory: true, keepScroll: true });
@@ -6269,7 +6401,7 @@ const Outbox = (() => {
   }
 
   // ------------------------------------------------------------ Anzeige
-  const kindText = (j) => (j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
+  const kindText = (j) => (j.kind === 'move' ? 'Verschieben nach „' + (nbShort(S.notebooks.find((b) => b.id === j.notebookId)) || 'Notizbuch') + '“' : j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
   function render() {
     const el = $('#outbox');
     if (!el) return;
@@ -6322,7 +6454,7 @@ const Outbox = (() => {
     addEventListener('offline', render);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flush(); });
   }
-  return { load, put, del, run, flush, list, count, pendingEdit, bind, render, showDialog, get loaded() { return loaded; } };
+  return { load, put, del, run, flush, list, count, pendingEdit, pendingMove, bind, render, showDialog, get loaded() { return loaded; } };
 })();
 
 </script>
