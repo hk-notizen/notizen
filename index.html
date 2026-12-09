@@ -299,6 +299,16 @@ body.reader.single #app{grid-template-columns:100%}
 @media (max-width:760px){body.reader #app{grid-template-columns:100%}}
 body.reader #crumb{color:#1f8a5b;font-weight:600}
 .reader-hint{color:#6b7280;padding:40px 20px;text-align:center}
+
+/* 1.8.0: Speichern ohne Netz */
+.outbox{background:#fff4d6;border:1px solid #f0d58a;color:#7a5a00;border-radius:8px;padding:7px 10px;font-size:13px;margin-bottom:8px;cursor:pointer}
+.pend-hint{background:#fff4d6;border:1px solid #f0d58a;color:#7a5a00;border-radius:8px;padding:8px 10px;font-size:13px;margin:0 0 12px;cursor:pointer}
+.ob-item{border-top:1px solid var(--line);padding:10px 0}
+.ob-item .ob-k{font-size:12px;color:#6b7280;margin-left:6px}
+.ob-item .ob-m{font-size:12px;color:#6b7280;margin:2px 0 6px}
+.ob-item .ob-b{display:flex;gap:6px;flex-wrap:wrap}
+.ob-item .btn{padding:5px 10px;font-size:13px}
+.btn.danger{color:#c2382b}
 </style>
 </head>
 <body>
@@ -337,6 +347,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
   <div class="side-shade"></div>
   <section id="list">
     <div class="list-top">
+      <div class="outbox hidden" id="outbox" role="button" title="Auf diesem Gerät gespeicherte Änderungen anzeigen"></div>
       <div class="list-head"><button class="icon-btn only-narrow" id="menubtn" title="Notizbücher">☰</button><h2 id="listtitle">Alle Notizen</h2><button class="icon-btn link-btn hidden" id="nblinkbtn" title="Link zu diesem Notizbuch kopieren (zum Einfügen in andere Apps)">🔗</button><button class="newbtn" id="newbtn" title="Neue Notiz anlegen">＋ Neu</button></div>
       <div class="search"><span>🔍</span><input id="q" type="search" placeholder="Notizen durchsuchen" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"><button class="icon-btn" id="qclear" title="Suche leeren">✕</button></div>
       <div class="list-meta"><span id="count"></span>
@@ -2380,7 +2391,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3420,6 +3431,7 @@ async function sync(manual = false) {
     if (failed.size) toast(`${failed.size} Notiz(en) konnten gerade nicht aus pCloud geladen werden – beim nächsten Abgleich wird es erneut versucht.`, 8000);
     else if (manual) toast(done.length || removed.length ? `Aktualisiert: ${done.length} geändert, ${removed.length} entfernt` : 'Alles auf dem neuesten Stand');
     if (Inbox.load().length) setTimeout(() => Inbox.flush(), 0);
+    if (Outbox.count()) setTimeout(() => Outbox.flush(), 0);
     Links.synced = true;
     if (Links.pending) Links.tryOpen();
   } catch (e) {
@@ -4090,15 +4102,35 @@ async function openNote(id, opt = {}) {
       blobUrls.push(u); urlCache.set(name, u);
       return u;
     };
-    const html = z['content.html'] ? u8text(z['content.html']) : '';
+    let html = z['content.html'] ? u8text(z['content.html']) : '';
+    // 1.8.0: wartet für diese Notiz eine Änderung auf das Speichern, diese Fassung zeigen
+    const pend = Outbox.pendingEdit(id);
+    if (pend && !pend.trash) { html = pend.html; pendHint(pend); }
     S.currentDoc = { id, html, urlFor };
     renderBody($('#notehost .body-host'), html, { rec, files, big, urlFor, resByName: byName, terms: S.q.trim() ? r.terms : [], phrases: S.q.trim() ? r.phrases : [] });
     if (opt.keepScroll) scroller.scrollTop = keepTop;
   } catch (e) {
     if (seq !== openSeq) return;
     if (e.auth) { logout(true); return; }
+    // 1.8.0: ohne Verbindung wenigstens die auf dem Gerät wartende Fassung zeigen (ohne Bilder)
+    const pend = Outbox.pendingEdit(id);
+    if (pend && !pend.trash) {
+      renderBody($('#notehost .body-host'), pend.html, { rec, files: new Map(), big: new Map(), urlFor: () => null, resByName: new Map(), terms: [], phrases: [] });
+      pendHint(pend, 'Bilder und Anhänge erscheinen, sobald wieder eine Verbindung besteht. ');
+      return;
+    }
     $('#notehost .body-host').innerHTML = `<div class="loading" style="color:#c2382b">${esc(e.message || 'Fehler beim Laden.')}</div>`;
   }
+}
+/** 1.8.0: Hinweis über dem Notiztext, wenn eine Änderung auf das Speichern wartet */
+function pendHint(pend, extra = '') {
+  const host = $('#notehost .view-inner');
+  if (!host || $('.pend-hint', host)) return;
+  const d = document.createElement('div');
+  d.className = 'pend-hint';
+  d.textContent = `⏳ Ihre Änderung vom ${fmtDateTime(pend.updated || pend.created)} ist auf diesem Gerät gespeichert und wartet auf die Übertragung zu pCloud. ${extra}`;
+  d.addEventListener('click', () => Outbox.showDialog());
+  host.insertBefore(d, $('.body-host', host));
 }
 
 function sanitize(root) {
@@ -4443,7 +4475,12 @@ function showSettings() {
       if (v !== S.root) { S.root = v.startsWith('/') ? v : '/' + v; store.set('root', S.root); await resetData(); sync(true); }
     };
     $('#clearcache', ov).onclick = async () => { ov.remove(); await resetData(); toast('Zwischenspeicher geleert – lade neu …'); sync(true); };
-    $('#logoutbtn', ov).onclick = () => { ov.remove(); logout(); };
+    $('#logoutbtn', ov).onclick = () => {
+      // 1.8.0: wartende Änderungen bleiben auf dem Gerät (werden nach der nächsten Anmeldung übertragen) – vorher fragen
+      const n = Outbox.count();
+      if (n && !confirm(`${n === 1 ? 'Eine Änderung wartet' : n + ' Änderungen warten'} noch auf das Speichern. Sie bleiben auf diesem Gerät und werden nach der nächsten Anmeldung übertragen. Trotzdem abmelden?`)) return;
+      ov.remove(); logout();
+    };
   });
 }
 async function resetData() {
@@ -4504,6 +4541,8 @@ async function startApp() {
   // Abgleich beim Öffnen nur, wenn der letzte länger als 5 Minuten zurückliegt (1.5.4: schnelles
   // Öffnen/Schließen lud sonst jedes Mal die komplette Dateiliste aus pCloud); kurz verzögert.
   if (!single && (!S.notes.size || !S.lastSync || Date.now() - S.lastSync > 5 * 60000)) setTimeout(() => sync(), 1500);
+  // 1.8.0: auf dem Gerät wartende Änderungen anzeigen und übertragen
+  Outbox.load().then(() => { if (Outbox.count()) setTimeout(() => Outbox.flush(), 2500); });
 }
 
 // ---------------------------------------------------------------- Start
@@ -4559,6 +4598,7 @@ function bind() {
   $('#backbtn').addEventListener('click', () => { if (history.state?.note) history.back(); else showList(); });
   $('#notehost').addEventListener('click', (e) => { const t = e.target.closest('[data-tag]'); if (t) setView({ type: 'tag', id: t.dataset.tag }); });
   addEventListener('popstate', () => { if (isMobile()) showList(); });
+  Outbox.bind();
   // nach längerer Pause automatisch abgleichen
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && API.auth && !Reader.code && !Links.isSingle() && (!S.lastSync || Date.now() - S.lastSync > 5 * 60000)) sync(); });
 }
@@ -5322,10 +5362,32 @@ const Scanner = (() => {
         if (p.kind === 'file') files.push({ name: p.name, blob: p.file, mime: 'application/pdf', kind: 'pdf' });
       }
       const kind = docs.length || st.pages.some((p) => p.kind === 'file') ? 'scan' : 'foto';
-      const id = await createNote({ title, notebookId, text, files, source: kind }, (t) => busy(t));
+      // 1.8.0: als Auftrag für den Ausgang; gelingt das Hochladen nicht, bleibt alles auf dem Gerät und wird nachgeholt
+      if (!st.noteId) st.noteId = newId();
+      busy('Wird vorbereitet …');
+      const jf = [];
+      for (const f of files) jf.push({ name: f.name, mime: f.mime, data: await f.blob.arrayBuffer() });
+      const job = { key: 's-' + st.noteId, kind: 'new', newId: st.noteId, title, notebookId, html: noteHtml(st.noteId, text, files), source: kind, files: jf, created: Date.now() };
       store.set('scanNotebook', notebookId);
-      busy('');
       const nb = (S.notebooks || []).find((x) => x.id === notebookId);
+      let id = null, fail = null;
+      if (navigator.onLine === false) fail = new ApiError(-1, 'Keine Internetverbindung.');
+      else { try { id = (await Outbox.run(job, (t) => busy(t))).id; } catch (e) { console.error(e); fail = e; } }
+      if (fail) {
+        busy('Wird auf dem Gerät gespeichert …');
+        job.lastError = fail.message; job.lastTry = Date.now();
+        const kept = await Outbox.put(job);
+        busy('');
+        if (!kept) throw new Error(fail.message + ' – und der Gerätespeicher ist nicht verfügbar');
+        st.noteId = null;
+        close(true);
+        await new Promise((r) => setTimeout(r, 120));
+        toast(`Gerade keine Verbindung zu pCloud. Die Aufnahme ist auf diesem Gerät gespeichert und wird automatisch in „${nb ? nb.name : 'Notizbuch'}“ übertragen.`, 7000);
+        if (fail.auth) setTimeout(() => logout(true), 4000);
+        return;
+      }
+      st.noteId = null;
+      busy('');
       close(true);
       await new Promise((r) => setTimeout(r, 120)); // Zurück-Schritt des Verlaufs abwarten
       toast(`Gespeichert in „${nb ? nb.name : 'Notizbuch'}“`, 3500);
@@ -5590,7 +5652,7 @@ const Editor = (() => {
     ul[data-type="taskList"] li>label input{width:20px;height:20px}
     img{max-width:100%;height:auto}`;
 
-  const st = { el: null, frame: null, doc: null, id: null, isNew: false, base: null, initial: '', title0: '', nb0: '', saving: false, range: null };
+  const st = { el: null, frame: null, doc: null, id: null, isNew: false, base: null, initial: '', title0: '', nb0: '', saving: false, range: null, jobKey: null, pend: null };
 
   // ------------------------------------------------------------ Oberfläche
   function html() {
@@ -5643,8 +5705,16 @@ const Editor = (() => {
     const rec = S.notes.get(d.id), L = S.listing.get(d.id);
     if (!rec || !L) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
     if (rec.trashed) { toast('Notizen im Papierkorb können nicht bearbeitet werden.'); return; }
+    // 1.8.0: wartet für diese Notiz noch eine Änderung auf das Speichern, daran weiterarbeiten (Ausgangsbasis bleibt)
+    const pend = Outbox.pendingEdit(d.id);
+    if (pend) { build({ id: d.id, isNew: false, title: pend.title, notebookId: pend.notebookId, html: pend.html, urlFor: d.urlFor, base: { ...pend.base }, job: pend }); return; }
     build({ id: d.id, isNew: false, title: rec.title || '', notebookId: rec.notebookId, html: d.html, urlFor: d.urlFor,
       base: { content: fsig(L.files['content.html']), note: fsig(L.files['note.json']), folderid: L.folderid } });
+  }
+  /** 1.8.0: noch nicht gespeicherte neue Textnotiz aus dem Ausgang weiter bearbeiten */
+  function openJob(job) {
+    if (job.kind !== 'new' || (job.files && job.files.length)) return;
+    build({ id: null, isNew: true, title: job.title, notebookId: job.notebookId, html: job.html, urlFor: () => null, base: null, job });
   }
   /** Neue Textnotiz */
   function openNew() {
@@ -5657,7 +5727,8 @@ const Editor = (() => {
 
   function build(o) {
     if (st.el) return;
-    st.id = o.id; st.isNew = o.isNew; st.base = o.base; st.saving = false; st.range = null; st.newId = null;
+    st.id = o.id; st.isNew = o.isNew; st.base = o.base; st.saving = false; st.range = null; st.newId = o.job && o.job.newId ? o.job.newId : null;
+    st.jobKey = o.job ? o.job.key : null; st.pend = o.job || null;
     const el = document.createElement('div');
     el.id = 'editor'; el.className = 'editor';
     el.innerHTML = html();
@@ -5978,22 +6049,7 @@ const Editor = (() => {
     inp.addEventListener('blur', () => setTimeout(() => { if (!st.el) return; list.classList.add('hidden'); setNotebook(inp.dataset.id); }, 150));
   }
 
-  // ------------------------------------------------------------ Speichern
-  async function readNoteJson(fileid) {
-    const z = await getFiles([{ fileid, name: 'note.json' }], () => 'note.json');
-    const k = Object.keys(z).find((n) => n.endsWith('note.json'));
-    return k ? JSON.parse(u8text(z[k])) : null;
-  }
-  /** Prüft, ob die Notiz seit Beginn der Bearbeitung anderswo geändert wurde. Ergebnis: { files } oder { conflict } */
-  async function checkBase() {
-    let r;
-    try { r = await API.call('listfolder', { folderid: st.base.folderid, timeformat: 'timestamp' }); }
-    catch (e) { if (e.code === 2005) return { gone: true }; throw e; }
-    const files = {};
-    for (const c of r.metadata.contents || []) if (!c.isfolder) files[c.name] = c;
-    const conflict = fsig(files['content.html']) !== st.base.content || fsig(files['note.json']) !== st.base.note;
-    return { files, conflict };
-  }
+  // ------------------------------------------------------------ Speichern (1.8.0: über den Ausgang, siehe Outbox)
   async function save(opt = {}) {
     if (st.saving || !st.doc) return;
     const title = q('#edtitle').value.trim();
@@ -6001,69 +6057,268 @@ const Editor = (() => {
     if (!notebookId) { toast('Bitte ein Notizbuch wählen.'); return; }
     const htmlNow = serialize();
     if (!opt.trash && !st.isNew && !changed()) { close(true); return; }
+    const now = Date.now();
+    let job;
+    if (st.isNew) {
+      if (!st.newId) st.newId = Scanner.newId();
+      job = { key: st.jobKey || 'n-' + st.newId, kind: 'new', newId: st.newId, title, notebookId, html: htmlNow, source: '', created: (st.pend && st.pend.created) || now };
+    } else {
+      job = { key: st.jobKey || 'e-' + st.id, kind: 'edit', id: st.id, folderid: st.base.folderid, base: { ...st.base }, title, notebookId, html: htmlNow,
+        htmlChanged: !!(st.pend && st.pend.htmlChanged) || htmlNow !== st.initial, trash: !!opt.trash, conflictId: st.pend ? st.pend.conflictId : undefined, created: (st.pend && st.pend.created) || now };
+    }
     st.saving = true;
     q('#edsave').disabled = true;
     busy('Wird gespeichert …');
-    try {
-      let id = st.id, msg = 'Gespeichert';
-      if (st.isNew) {
-        id = await createNote({ title, notebookId, html: htmlNow });
-      } else {
-        const chk = await checkBase();
-        if (opt.trash) {
-          if (chk.gone) throw new Error('Die Notiz ist in pCloud nicht mehr vorhanden.');
-          const meta = (await readNoteJson(chk.files['note.json'].fileid)) || {};
-          meta.trashed = Date.now(); meta.updated = Date.now();
-          await Scanner.upload(st.base.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
-          msg = 'In den Papierkorb verschoben';
-        } else if (chk.gone || chk.conflict) {
-          // anderswo geändert oder gelöscht: nichts überschreiben, eigene Fassung als neue Notiz
-          const t2 = (title || 'Ohne Titel') + ' (Konflikt – Fassung vom ' + (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : 'Browser') + ')';
-          id = await createNote({ title: t2, notebookId, html: htmlNow });
-          msg = chk.gone ? 'Die Notiz wurde inzwischen gelöscht – Ihre Fassung wurde als neue Notiz gespeichert.'
-            : 'Die Notiz wurde inzwischen an einem anderen Gerät geändert. Ihre Fassung wurde als eigene Notiz „' + t2 + '“ gespeichert – bitte zusammenführen.';
-        } else {
-          const meta = (await readNoteJson(chk.files['note.json'].fileid)) || {};
-          if (htmlNow !== st.initial) await Scanner.upload(st.base.folderid, 'content.html', new Blob([htmlNow], { type: 'text/html' }));
-          meta.id = id; meta.title = title; meta.notebookId = notebookId; meta.updated = Date.now();
-          delete meta.clipPending; // selbst bearbeitet: die PC-App ersetzt den Inhalt nicht mehr
-          await Scanner.upload(st.base.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
-        }
-      }
-      busy('');
+    let r = null, err = null;
+    if (navigator.onLine === false) err = new ApiError(-1, 'Keine Internetverbindung.');
+    else { try { r = await Outbox.run(job); } catch (e) { console.error(e); err = e; } }
+    busy('');
+    if (r) {
+      if (st.jobKey) await Outbox.del(st.jobKey);
       close(true);
-      await new Promise((r) => setTimeout(r, 120));
-      toast(msg, msg.length > 40 ? 9000 : 2600);
+      await new Promise((res) => setTimeout(res, 120));
+      toast(r.msg, r.msg.length > 40 ? 9000 : 2600);
       await sync();
-      if (S.notes.has(id)) openNote(id, { noHistory: true });
-    } catch (e) {
-      console.error(e);
-      busy('');
-      st.saving = false;
-      q('#edsave').disabled = false;
-      if (e.auth) toast('Die Anmeldung bei pCloud ist abgelaufen. Bitte den Text vorher kopieren, dann neu anmelden.', 9000);
-      else toast('Speichern fehlgeschlagen: ' + e.message + ' – bitte erneut „Fertig“ tippen.', 8000);
+      if (S.notes.has(r.id)) openNote(r.id, { noHistory: true });
+      return;
     }
+    // nicht gespeichert: auf dem Gerät ablegen, damit nichts verloren geht; später automatisch nachholen
+    job.lastError = err.message; job.lastTry = Date.now();
+    const kept = await Outbox.put(job);
+    const id = st.id;
+    close(true);
+    await new Promise((res) => setTimeout(res, 120));
+    if (!kept) toast('Speichern fehlgeschlagen (' + err.message + ') und der Gerätespeicher ist nicht verfügbar. Die Änderung bleibt nur, solange die App geöffnet ist – bitte später unter „Warten auf das Speichern“ erneut versuchen.', 12000);
+    else if (err.auth) toast('Die Anmeldung bei pCloud ist abgelaufen. Die Änderung ist auf diesem Gerät gespeichert und wird nach der nächsten Anmeldung übertragen.', 10000);
+    else toast('Gerade keine Verbindung zu pCloud. Die Änderung ist auf diesem Gerät gespeichert und wird automatisch übertragen.', 7000);
+    if (id && S.current === id) openNote(id, { noHistory: true, keepScroll: true });
+    if (err.auth) setTimeout(() => logout(true), 4000);
   }
   async function trash() {
-    if (st.isNew) { if (confirm('Neue Notiz verwerfen?')) close(true); return; }
+    if (st.isNew) {
+      if (!confirm(st.jobKey ? 'Diese noch nicht gespeicherte Notiz verwerfen?' : 'Neue Notiz verwerfen?')) return;
+      if (st.jobKey) await Outbox.del(st.jobKey);
+      close(true); return;
+    }
     if (!confirm('Diese Notiz in den Papierkorb verschieben? (In der PC-App wiederherstellbar.)')) return;
     save({ trash: true });
   }
-  async function createNote({ title, notebookId, html }) {
-    const nf0 = await Scanner.notesFolder();
-    const id = st.newId || (st.newId = Scanner.newId());
-    const nf = await Scanner.mkdir(nf0, id);
-    await Scanner.upload(nf, 'content.html', new Blob([html || '<p></p>'], { type: 'text/html' }));
+
+  return { open, openNew, openJob, close, _st: st, _serialize: () => serialize() };
+})();
+
+// ---------------------------------------------------------------- 1.8.0: Speichern ohne Netz („Ausgang“)
+// Was beim Speichern nicht zu pCloud gelangt (keine Verbindung, Server nicht erreichbar, Anmeldung abgelaufen),
+// wird auf dem Gerät abgelegt (IndexedDB „notizen-ausgang“, unabhängig vom Zwischenspeicher der Notizen und bleibt
+// auch beim Abmelden erhalten) und automatisch nachgeholt: beim Start, wenn wieder Netz da ist, beim Zurückkehren
+// in die App, nach jedem Abgleich und jede Minute. Aufträge: „edit“ (bestehende Notiz, auch Papierkorb) und
+// „new“ (neue Notiz, auch Scan mit Dateien). Wurde die Notiz inzwischen anderswo geändert, wird nichts
+// überschrieben – die Fassung von hier wird als eigene Notiz „… (Konflikt – Fassung vom iPhone)“ gespeichert.
+const Outbox = (() => {
+  const DBNAME = 'notizen-ausgang';
+  const jobs = new Map();
+  let db = null, busy = false, timer = null, loaded = false;
+  async function openDb() {
+    if (db || !window.indexedDB) return db;
+    db = await new Promise((res) => {
+      try {
+        const rq = indexedDB.open(DBNAME, 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore('jobs', { keyPath: 'key' });
+        rq.onsuccess = () => res(rq.result);
+        rq.onerror = () => res(null);
+      } catch { res(null); }
+    });
+    return db;
+  }
+  function tx(mode, fn) {
+    return openDb().then((d) => (!d ? null : new Promise((res, rej) => {
+      try {
+        const t = d.transaction('jobs', mode);
+        const out = fn(t.objectStore('jobs'));
+        t.oncomplete = () => res(out && 'result' in out ? out.result : true);
+        t.onerror = () => rej(t.error || new Error('Gerätespeicher nicht verfügbar'));
+        t.onabort = () => rej(t.error || new Error('Gerätespeicher voll?'));
+      } catch (e) { rej(e); }
+    })));
+  }
+  const list = () => [...jobs.values()].sort((a, b) => a.created - b.created);
+  const count = () => jobs.size;
+  async function load() {
+    try { const all = await tx('readonly', (s) => s.getAll()); for (const j of all || []) jobs.set(j.key, j); } catch (e) { console.error(e); }
+    loaded = true; render(); return list();
+  }
+  /** Auftrag ablegen bzw. ersetzen; true = dauerhaft auf dem Gerät gespeichert */
+  async function put(job) {
+    job.updated = Date.now();
+    jobs.set(job.key, job);
+    let ok = false;
+    try { ok = !!(await tx('readwrite', (s) => s.put(job))); } catch (e) { console.error(e); }
+    render(); schedule();
+    return ok;
+  }
+  async function del(key) {
+    jobs.delete(key);
+    try { await tx('readwrite', (s) => s.delete(key)); } catch (e) { console.error(e); }
+    render();
+  }
+  const pendingEdit = (id) => list().find((j) => j.kind === 'edit' && j.id === id) || null;
+  const isNetErr = (e) => navigator.onLine === false || e.code === -1 || e.code === -4 || /fetch|network|load failed/i.test(e.message || '');
+  const device = () => (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : 'Browser');
+
+  // ------------------------------------------------------------ Ausführen (auch direkt beim Speichern benutzt)
+  async function filesOf(folderid) {
+    const r = await API.call('listfolder', { folderid, timeformat: 'timestamp' });
+    const files = {};
+    for (const c of r.metadata.contents || []) if (!c.isfolder) files[c.name] = c;
+    return files;
+  }
+  async function readNoteJson(fileid) {
+    const z = await getFiles([{ fileid, name: 'note.json' }], () => 'note.json');
+    const k = Object.keys(z).find((n) => n.endsWith('note.json'));
+    return k ? JSON.parse(u8text(z[k])) : null;
+  }
+  /** neue Notiz anlegen. Reihenfolge: Ordner, Anhänge, content.html, zuletzt note.json – erst dann gilt sie als vollständig.
+   *  Mehrfaches Ausführen (nach Abbruch) schadet nicht: Ordner werden nur angelegt, wenn sie fehlen; Dateien überschrieben. */
+  async function createNote(job, id, title, progress = () => {}) {
+    progress('Wird gespeichert …');
+    const nf = await Scanner.mkdir(await Scanner.notesFolder(), id);
+    if (job.files && job.files.length) {
+      const rf = await Scanner.mkdir(nf, 'res');
+      let i = 0;
+      for (const f of job.files) { i++; progress(`Wird hochgeladen … ${i} von ${job.files.length}`); await Scanner.upload(rf, f.name, new Blob([f.data], { type: f.mime })); }
+    }
+    await Scanner.upload(nf, 'content.html', new Blob([job.html || '<p></p>'], { type: 'text/html' }));
     const now = Date.now();
-    const meta = { id, title, notebookId, tagIds: [], created: now, updated: now, trashed: null, source: '', sourceUrl: '', author: '', hasOriginal: false, mail: null };
+    const meta = { id, title, notebookId: job.notebookId, tagIds: [], created: job.created || now, updated: now, trashed: null, source: job.source || '', sourceUrl: '', author: '', hasOriginal: false, mail: null };
     await Scanner.upload(nf, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
-    st.newId = null;
     return id;
   }
+  async function run(job, progress) {
+    if (job.kind === 'new') return { id: await createNote(job, job.newId, job.title, progress), msg: 'Gespeichert' };
+    // bestehende Notiz: hat sie sich seit Beginn der Bearbeitung anderswo geändert?
+    let files = null, gone = false;
+    try { files = await filesOf(job.folderid); } catch (e) { if (e.code === 2005) gone = true; else throw e; }
+    const conflict = !gone && (fsig(files['content.html']) !== job.base.content || fsig(files['note.json']) !== job.base.note);
+    if (job.trash) {
+      if (gone) throw new Error('Die Notiz ist in pCloud nicht mehr vorhanden.');
+      const meta = (await readNoteJson(files['note.json'].fileid)) || {};
+      meta.trashed = Date.now(); meta.updated = Date.now();
+      await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
+      return { id: job.id, msg: 'In den Papierkorb verschoben' };
+    }
+    if (gone || conflict) {
+      // nichts überschreiben: eigene Fassung als neue Notiz (Kennung wird gemerkt, damit ein zweiter Versuch keine zweite anlegt)
+      if (!job.conflictId) { job.conflictId = Scanner.newId(); if (jobs.has(job.key)) await put(job); }
+      const t2 = (job.title || 'Ohne Titel') + ' (Konflikt – Fassung vom ' + device() + ')';
+      const id = await createNote({ ...job, files: [], source: '' }, job.conflictId, t2, progress);
+      return { id, msg: gone ? 'Die Notiz wurde inzwischen gelöscht – Ihre Fassung wurde als neue Notiz gespeichert.'
+        : 'Die Notiz wurde inzwischen an einem anderen Gerät geändert. Ihre Fassung wurde als eigene Notiz „' + t2 + '“ gespeichert – bitte zusammenführen.' };
+    }
+    const meta = (await readNoteJson(files['note.json'].fileid)) || {};
+    if (job.htmlChanged && !job.contentDone) {
+      await Scanner.upload(job.folderid, 'content.html', new Blob([job.html], { type: 'text/html' }));
+      // neue Kennung von content.html merken: bricht es vor note.json ab, ist das beim nächsten Versuch kein Konflikt
+      try { const f2 = await filesOf(job.folderid); job.base = { ...job.base, content: fsig(f2['content.html']) }; } catch {}
+      job.contentDone = true;
+      if (jobs.has(job.key)) await put(job);
+    }
+    meta.id = job.id; meta.title = job.title; meta.notebookId = job.notebookId; meta.updated = Date.now();
+    delete meta.clipPending; // selbst bearbeitet: die PC-App ersetzt den Inhalt nicht mehr
+    await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
+    return { id: job.id, msg: 'Gespeichert' };
+  }
 
-  return { open, openNew, close, _st: st, _serialize: () => serialize() };
+  /** alle wartenden Aufträge nacheinander übertragen */
+  async function flush(opt = {}) {
+    if (busy || !API.auth || Reader.code || !jobs.size) { schedule(); return; }
+    if (navigator.onLine === false && !opt.manual) { schedule(); return; }
+    busy = true; render();
+    const done = [];
+    let err = null;
+    try {
+      for (const job of list()) {
+        if (Editor._st.el && Editor._st.jobKey === job.key) continue; // wird gerade bearbeitet
+        try { done.push(await run(job)); await del(job.key); }
+        catch (e) {
+          console.error(e);
+          err = e;
+          job.tries = (job.tries || 0) + 1; job.lastError = e.message; job.lastTry = Date.now();
+          await put(job);
+          if (e.auth || isNetErr(e)) break;
+        }
+      }
+    } finally { busy = false; render(); }
+    if (err && err.auth) { toast('Die Anmeldung bei pCloud ist abgelaufen. Wartende Änderungen bleiben auf diesem Gerät und werden nach der Anmeldung übertragen.', 9000); logout(true); return; }
+    if (done.length) {
+      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben');
+      toast(special ? special.msg : done.length === 1 ? 'Wartende Änderung wurde bei pCloud gespeichert.' : `${done.length} wartende Änderungen wurden bei pCloud gespeichert.`, special ? 10000 : 4000);
+      await sync();
+      if (done.length === 1 && S.notes.has(done[0].id) && (!isMobile() || document.body.classList.contains('show-note'))) openNote(done[0].id, { noHistory: true, keepScroll: true });
+    } else if (opt.manual && err) toast('Noch nicht möglich: ' + err.message, 6000);
+    schedule();
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (jobs.size) timer = setTimeout(() => flush(), 60000);
+  }
+
+  // ------------------------------------------------------------ Anzeige
+  const kindText = (j) => (j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
+  function render() {
+    const el = $('#outbox');
+    if (!el) return;
+    const n = jobs.size;
+    el.classList.toggle('hidden', !n);
+    if (!n) return;
+    el.textContent = (busy ? '⟳ ' : '⏳ ') + (n === 1 ? '1 Änderung wartet' : n + ' Änderungen warten') + ' auf das Speichern' + (busy ? ' … wird übertragen' : navigator.onLine === false ? ' (offline)' : '');
+  }
+  const plain = (html) => { const d = document.createElement('div'); d.innerHTML = html || ''; for (const b of d.querySelectorAll('p,div,li,h1,h2,h3,h4,h5,h6,br,tr')) b.append('\n'); return d.textContent.replace(/\n{3,}/g, '\n\n').trim(); };
+  function showDialog() {
+    const ov = dialog(`<h2>Warten auf das Speichern</h2>
+      <p style="margin:0 0 10px;color:#6b7280;font-size:13px">Diese Änderungen sind auf diesem Gerät gespeichert und werden automatisch zu pCloud übertragen, sobald eine Verbindung besteht.</p>
+      <div id="obitems"></div>
+      <div class="row"><button class="btn light" data-close>Schließen</button><button class="btn" id="obnow">Jetzt übertragen</button></div>`, (ov) => {
+      const box = $('#obitems', ov);
+      const draw = () => {
+        const items = list();
+        if (!items.length) { box.innerHTML = '<p>Alles ist gespeichert.</p>'; return; }
+        box.innerHTML = items.map((j) => `<div class="ob-item" data-key="${esc(j.key)}">
+          <div class="ob-t"><b>${esc(j.title || 'Ohne Titel')}</b> <span class="ob-k">${esc(kindText(j))}</span></div>
+          <div class="ob-m">seit ${esc(fmtDateTime(j.created))}${j.lastError ? ' · zuletzt: ' + esc(j.lastError) : ''}</div>
+          <div class="ob-b">${(j.kind === 'edit' && !j.trash && S.notes.has(j.id)) || (j.kind === 'new' && !(j.files && j.files.length)) ? '<button class="btn light" data-a="edit">Bearbeiten</button>' : ''}${j.html ? '<button class="btn light" data-a="copy">Text kopieren</button>' : ''}<button class="btn light danger" data-a="drop">Verwerfen</button></div></div>`).join('');
+      };
+      draw();
+      box.addEventListener('click', async (e) => {
+        const b = e.target.closest('button[data-a]');
+        if (!b) return;
+        const j = jobs.get(b.closest('.ob-item').dataset.key);
+        if (!j) return;
+        if (b.dataset.a === 'copy') {
+          const t = (j.title ? j.title + '\n\n' : '') + plain(j.html);
+          try { await navigator.clipboard.writeText(t); toast('Text kopiert'); } catch { toast('Kopieren nicht möglich'); }
+        } else if (b.dataset.a === 'drop') {
+          if (!confirm('„' + (j.title || 'Ohne Titel') + '“ verwerfen? Diese Änderung geht dann verloren.')) return;
+          await del(j.key); draw();
+        } else if (b.dataset.a === 'edit') {
+          ov.remove();
+          if (j.kind === 'new') Editor.openJob(j);
+          else { await openNote(j.id); setTimeout(() => { if (S.currentDoc && S.currentDoc.id === j.id) Editor.open(); }, 50); }
+        }
+      });
+      $('#obnow', ov).onclick = async () => { $('#obnow', ov).disabled = true; await flush({ manual: true }); $('#obnow', ov).disabled = false; draw(); };
+    });
+    return ov;
+  }
+  function bind() {
+    const el = $('#outbox');
+    if (el) el.addEventListener('click', showDialog);
+    addEventListener('online', () => { render(); flush(); });
+    addEventListener('offline', render);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flush(); });
+  }
+  return { load, put, del, run, flush, list, count, pendingEdit, bind, render, showDialog, get loaded() { return loaded; } };
 })();
+
 </script>
 </body>
 </html>
