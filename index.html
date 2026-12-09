@@ -2391,7 +2391,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3302,6 +3302,12 @@ const SEARCH_INDEX_VERSION = 1;
 const SYNC_BATCH = 25, SYNC_PARALLEL = 4, SYNC_TIMEOUT = 45000;
 // 1.7.0: über den eigenen Server größere Pakete (je Notiz meist 2–3 Dateien; Server-Grenze 200 Dateien je Paket)
 const NZ_BATCH = 60, NZ_BATCH_FILES = 150, NZ_BATCH_BYTES = 4e6, NZ_TIMEOUT = 90000;
+/** 1.8.1: Abgleich, der sicher erst NACH dem Aufruf beginnt. Läuft gerade einer (z. B. beim Start), hat er die
+ *  Dateiliste womöglich schon vor dem eben Gespeicherten gelesen – dann sein Ende abwarten und neu abgleichen. */
+async function syncFresh() {
+  for (let i = 0; S.syncing && i < 900; i++) await sleep(200);
+  await sync();
+}
 async function sync(manual = false) {
   if (S.syncing || !API.auth) return;
   S.syncing = true;
@@ -3516,7 +3522,7 @@ const Inbox = {
     } finally { this.busy = false; setStatus(); }
     if (last) {
       toast(`Seite gespeichert in „${last.nb}“`, 4000);
-      await sync();
+      await syncFresh();
       if (S.notes.has(last.id)) openNote(last.id);
     }
   },
@@ -5391,7 +5397,7 @@ const Scanner = (() => {
       close(true);
       await new Promise((r) => setTimeout(r, 120)); // Zurück-Schritt des Verlaufs abwarten
       toast(`Gespeichert in „${nb ? nb.name : 'Notizbuch'}“`, 3500);
-      await sync();
+      await syncFresh();
       if (S.notes.has(id)) openNote(id);
     } catch (e) {
       console.error(e);
@@ -6078,7 +6084,7 @@ const Editor = (() => {
       close(true);
       await new Promise((res) => setTimeout(res, 120));
       toast(r.msg, r.msg.length > 40 ? 9000 : 2600);
-      await sync();
+      await syncFresh();
       if (S.notes.has(r.id)) openNote(r.id, { noHistory: true });
       return;
     }
@@ -6252,7 +6258,7 @@ const Outbox = (() => {
     if (done.length) {
       const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben');
       toast(special ? special.msg : done.length === 1 ? 'Wartende Änderung wurde bei pCloud gespeichert.' : `${done.length} wartende Änderungen wurden bei pCloud gespeichert.`, special ? 10000 : 4000);
-      await sync();
+      await syncFresh();
       if (done.length === 1 && S.notes.has(done[0].id) && (!isMobile() || document.body.classList.contains('show-note'))) openNote(done[0].id, { noHistory: true, keepScroll: true });
     } else if (opt.manual && err) toast('Noch nicht möglich: ' + err.message, 6000);
     schedule();
