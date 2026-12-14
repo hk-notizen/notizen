@@ -367,6 +367,17 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .side-item.tag-leaf .ic{width:40px;margin:0 -6px 0 -10px}
 @media (pointer:coarse){.side-item.tag-leaf .ic{width:48px;margin:0 -6px 0 -12px}}
 .tag-path{display:block;font-size:11.5px;color:var(--side-m);line-height:1.25}
+
+/* 1.9.2: Schlagwörter in der Notizansicht vergeben */
+.tag-line{display:flex;align-items:flex-start;gap:8px;margin:0 0 10px}
+.tag-line .tags{flex:1;min-width:0;margin:3px 0 0}
+.tag-none{font-size:13px;color:var(--m)}
+.tag-wait{font-style:normal;color:#b45309;font-size:12.5px}
+.tg-list{max-height:46vh}
+.tg-item{display:flex;align-items:center;gap:10px}
+.tg-item small{display:block;color:var(--m);font-size:12px}
+.tg-box{flex:none;width:24px;height:24px;border:1.5px solid #b8c0c7;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
+.tg-item.on .tg-box{background:var(--accent);border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -2450,7 +2461,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.1';
+const VERSION = '1.9.2';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -4256,13 +4267,14 @@ async function openNote(id, opt = {}) {
     <h1 class="title">${hlTitle}</h1>
     <div class="meta-line"><span>Geändert ${fmtDateTime(rec.updated)}</span><span>Erstellt ${fmtDateTime(rec.created)}</span>${rec.author ? `<span>Autor: ${esc(rec.author)}</span>` : ''}${mail}${src}</div>
     ${nbLine(id, rec, nb)}
-    ${tags.length ? `<div class="tags">${tags.map((t) => `<span class="tag" data-tag="${esc(t.id)}">#${esc(t.name)}</span>`).join('')}</div>` : ''}
+    ${tagLine(id, rec, tags)}
     ${rec.trashed ? trashHint(id, rec) : ''}
     <div class="body-host"><div class="loading">Inhalt wird aus pCloud geladen …</div></div></div>`;
   $('#noview').classList.add('hidden');
   $('#notehost').classList.remove('hidden');
   $('#movebtn')?.addEventListener('click', () => Editor.moveDialog(id)); // 1.8.2
   bindTrashActs(id); // 1.9.0
+  $('#tagbtn')?.addEventListener('click', () => Editor.tagDialog(id)); // 1.9.2
   $('#crumb').classList.toggle('has-nbline', !!$('#notehost .nb-line')); // 1.8.3: am iPhone steht der volle Pfad in der Notizbuch-Zeile
   scroller.scrollTop = keepTop;
   try {
@@ -4359,6 +4371,24 @@ async function openNote(id, opt = {}) {
     if (isNetError(e)) { $('#notehost .body-host').innerHTML = '<div class="loading" style="color:#c2382b">Ohne Verbindung ist diese Notiz nicht verfügbar – auf diesem Gerät sind nur zuletzt geöffnete Notizen gespeichert.</div>'; return; }
     $('#notehost .body-host').innerHTML = `<div class="loading" style="color:#c2382b">${esc(e.message || 'Fehler beim Laden.')}</div>`;
   }
+}
+/** 1.9.2: Schlagwort-Zeile in der Notizansicht – Schlagwörter (antippbar) und Knopf „Schlagwörter“ zum Vergeben/Entfernen.
+ *  Wartet eine Änderung im Ausgang, wird diese Fassung gezeigt. Bei Lesefreigaben und im Papierkorb ohne Knopf. */
+function tagLine(id, rec, tags) {
+  const edit = !Reader.code && !!API.auth && !rec.trashed;
+  const pend = edit && typeof Outbox !== 'undefined' ? Outbox.pendingTags(id) : null;
+  const list = pend ? pend.tagIds.map((t) => S.tags.find((x) => x.id === t)).filter(Boolean) : tags;
+  if (!edit) return list.length ? `<div class="tags">${list.map((t) => `<span class="tag" data-tag="${esc(t.id)}">#${esc(t.name)}</span>`).join('')}</div>` : '';
+  const chips = list.length ? list.map((t) => `<span class="tag" data-tag="${esc(t.id)}">#${esc(t.name)}</span>`).join('') : '<span class="tag-none">keine Schlagwörter</span>';
+  return `<div class="tag-line"><div class="tags">${chips}${pend ? '<i class="tag-wait">(wartet auf das Speichern)</i>' : ''}</div><button class="nb-move" type="button" id="tagbtn" title="Schlagwörter vergeben oder entfernen">Schlagwörter</button></div>`;
+}
+function refreshTagLine(id) {
+  if (S.current !== id) return;
+  const rec = S.notes.get(id), el = $('#notehost .tag-line');
+  if (!rec || !el) return;
+  const t = document.createElement('div');
+  t.innerHTML = tagLine(id, rec, rec.tagIds.map((x) => S.tags.find((y) => y.id === x)).filter(Boolean));
+  if (t.firstElementChild) { el.replaceWith(t.firstElementChild); $('#tagbtn')?.addEventListener('click', () => Editor.tagDialog(id)); }
 }
 /** 1.9.0: Hinweis, dass die Notiz ohne Verbindung aus dem Gerätespeicher angezeigt wird */
 function offHint(at) {
@@ -6591,7 +6621,87 @@ const Editor = (() => {
     }
   }
 
-  return { open, openNew, openJob, close, moveDialog, move, restore, purgeDialog, purge, _st: st, _serialize: () => serialize() };
+  // ------------------------------------------------------------ 1.9.2: Schlagwörter vergeben/entfernen (auch ohne Verbindung)
+  const tagPath = (t) => { const p = []; let x = t.parentId && S.tags.find((y) => y.id === t.parentId), d = 0; while (x && d++ < 12) { p.unshift(x.name); x = x.parentId && S.tags.find((y) => y.id === x.parentId); } return p.join(' › '); };
+  /** Fenster „Schlagwörter“: Suchfeld mit ✕, Liste mit Häkchen (gewählte oben), „＋ Neues Schlagwort“; „Übernehmen“ speichert */
+  function tagDialog(id) {
+    const rec = S.notes.get(id);
+    if (!rec) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    if (rec.trashed) { toast('Notizen im Papierkorb können nicht geändert werden.'); return; }
+    const pend = Outbox.pendingTags(id);
+    const start = new Set(pend ? pend.tagIds : rec.tagIds || []);
+    const sel = new Set(start);
+    const ovr = dialog(`<h2>Schlagwörter</h2>
+      <p style="margin:0 0 8px;font-size:14px">für „${esc(rec.title || 'Ohne Titel')}“ – antippen setzt oder entfernt das Häkchen:</p>
+      <div class="nn-wrap"><input type="search" id="tgq" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Schlagwort suchen …"><button type="button" class="nn-clear hidden" id="tgclr" title="Suche löschen" aria-label="Suche löschen">✕</button></div>
+      <div class="mv-list tg-list" id="tglist"></div>
+      <div class="nn-err" id="tgerr"></div>
+      <div class="row"><button class="btn light" data-close>Abbrechen</button><button class="btn" id="tgok">Übernehmen</button></div>`, (ov) => {
+      const q = (s) => $(s, ov);
+      const draw = () => {
+        const t = q('#tgq').value.trim(), f = fold(t);
+        q('#tgclr').classList.toggle('hidden', !t);
+        const all = [...S.tags].sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true, sensitivity: 'base' }));
+        const hits = f ? all.filter((x) => fold(x.name).includes(f)) : [...all.filter((x) => sel.has(x.id)), ...all.filter((x) => !sel.has(x.id))];
+        let h = '';
+        if (t && !S.tags.some((x) => fold(x.name) === f)) h += `<div class="mv-item mv-new" data-newtag="${esc(t)}">＋ Neues Schlagwort „${esc(t)}“</div>`;
+        h += hits.map((x) => { const p = tagPath(x); return `<div class="mv-item tg-item${sel.has(x.id) ? ' on' : ''}" data-id="${esc(x.id)}"><span class="tg-box">${sel.has(x.id) ? '✓' : ''}</span><span>${p ? `<small>${esc(p)} ›</small>` : ''}${esc(x.name)}</span></div>`; }).join('');
+        if (!h) h = '<div class="mv-none">Kein Schlagwort gefunden.</div>';
+        q('#tglist').innerHTML = h;
+        q('#tgok').textContent = 'Übernehmen' + (sel.size ? ` (${sel.size})` : '');
+      };
+      draw();
+      q('#tgq').addEventListener('input', draw);
+      q('#tgclr').addEventListener('pointerdown', (e) => e.preventDefault());
+      q('#tgclr').addEventListener('click', () => { q('#tgq').value = ''; draw(); q('#tgq').focus(); });
+      q('#tglist').addEventListener('click', async (e) => {
+        const it = e.target.closest('.mv-item');
+        if (!it) return;
+        if (it.dataset.newtag) {
+          q('#tgerr').textContent = '';
+          it.textContent = 'Wird angelegt …';
+          try { const r = await TagNew.create(it.dataset.newtag); sel.add(r.tag.id); q('#tgq').value = ''; draw(); }
+          catch (err) { console.error(err); if (err.auth) { ov.remove(); logout(true); return; } q('#tgerr').textContent = 'Nicht angelegt: ' + err.message; draw(); }
+          return;
+        }
+        const tid = it.dataset.id;
+        sel.has(tid) ? sel.delete(tid) : sel.add(tid);
+        draw();
+      });
+      if (!isMobile()) setTimeout(() => q('#tgq').focus(), 50);
+      q('#tgok').addEventListener('click', () => {
+        const same = sel.size === start.size && [...sel].every((x) => start.has(x));
+        ov.remove();
+        if (!same) setTags(id, [...sel]);
+      });
+    });
+    ovr.querySelector('.dialog').classList.add('mv-dialog');
+  }
+  /** Schlagwörter speichern: direkt zu pCloud, ohne Verbindung über den Ausgang. Gespeichert wird als Änderung
+   *  (hinzu/weg) gegenüber dem Stand in pCloud, damit gleichzeitige Änderungen an der PC-App erhalten bleiben. */
+  async function setTags(id, tagIds) {
+    const rec = S.notes.get(id), L = S.listing.get(id);
+    if (!rec) return;
+    const base = new Set(rec.tagIds || []), fin = new Set(tagIds);
+    const add = [...fin].filter((x) => !base.has(x)), remove = [...base].filter((x) => !fin.has(x));
+    const old = Outbox.pendingTags(id);
+    if (!add.length && !remove.length) { if (old) { await Outbox.del(old.key); refreshTagLine(id); toast('Schlagwörter unverändert.'); } return; }
+    const job = { key: 'g-' + id, kind: 'tags', id, folderid: L ? L.folderid : null, title: rec.title || '', tagIds, add, remove, created: old ? old.created : Date.now() };
+    toast('Schlagwörter werden gespeichert …', 20000);
+    let r = null, err = null;
+    if (navigator.onLine === false) err = new ApiError(-1, 'Keine Internetverbindung.');
+    else { try { r = await Outbox.run(job); } catch (e) { console.error(e); err = e; } }
+    if (r) { if (old) await Outbox.del(old.key); toast(r.msg, 4000); await syncFresh(); if (S.current === id && S.notes.has(id)) openNote(id, { noHistory: true, keepScroll: true }); return; }
+    job.lastError = err.message; job.lastTry = Date.now();
+    const kept = await Outbox.put(job);
+    if (!kept) toast('Speichern fehlgeschlagen (' + err.message + ') und der Gerätespeicher ist nicht verfügbar. Bitte später erneut versuchen.', 10000);
+    else if (err.auth) toast('Die Anmeldung bei pCloud ist abgelaufen. Die Schlagwörter sind auf diesem Gerät gespeichert und werden nach der nächsten Anmeldung übertragen.', 10000);
+    else toast('Gerade keine Verbindung zu pCloud. Die Schlagwörter sind auf diesem Gerät gespeichert und werden automatisch übertragen.', 7000);
+    refreshTagLine(id);
+    if (err.auth) setTimeout(() => logout(true), 4000);
+  }
+
+  return { open, openNew, openJob, close, moveDialog, move, restore, purgeDialog, purge, tagDialog, setTags, _st: st, _serialize: () => serialize() };
 })();
 
 // ---------------------------------------------------------------- 1.8.0: Speichern ohne Netz („Ausgang“)
@@ -6651,6 +6761,7 @@ const Outbox = (() => {
   const pendingEdit = (id) => list().find((j) => j.kind === 'edit' && j.id === id) || null;
   const pendingMove = (id) => list().find((j) => j.kind === 'move' && j.id === id) || null; // 1.8.2
   const pendingRestore = (id) => list().find((j) => j.kind === 'restore' && j.id === id) || null; // 1.9.0
+  const pendingTags = (id) => list().find((j) => j.kind === 'tags' && j.id === id) || null; // 1.9.2
   const isNetErr = (e) => navigator.onLine === false || e.code === -1 || e.code === -4 || /fetch|network|load failed/i.test(e.message || '');
   const device = () => (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : 'Browser');
 
@@ -6698,6 +6809,24 @@ const Outbox = (() => {
         await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
       }
       return { id: job.id, msg: 'Verschoben nach „' + (nbShort(nb) || 'Notizbuch') + '“' };
+    }
+    if (job.kind === 'tags') {
+      // 1.9.2: Schlagwörter – note.json frisch lesen, hinzu/weg anwenden (Änderungsdatum bleibt, wie in der PC-App)
+      const gone = () => ({ id: job.id, msg: 'Die Notiz „' + (job.title || 'Ohne Titel') + '“ wurde inzwischen gelöscht – Schlagwörter nicht gespeichert.' });
+      if (!job.folderid) { const L = await listingOf(job.id); if (!L) return gone(); job.folderid = L.folderid; }
+      let files = null;
+      try { files = await filesOf(job.folderid); } catch (e) { if (e.code === 2005) return gone(); throw e; }
+      if (!files['note.json']) return gone();
+      const meta = await readNoteJson(files['note.json'].fileid);
+      if (!meta) throw new Error('note.json konnte nicht gelesen werden.');
+      const cur = Array.isArray(meta.tagIds) ? meta.tagIds : [];
+      const rm = new Set(job.remove || []);
+      const next = [...new Set([...cur.filter((x) => !rm.has(x)), ...(job.add || [])])];
+      if (next.length !== cur.length || next.some((x, i) => x !== cur[i])) {
+        meta.tagIds = next;
+        await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
+      }
+      return { id: job.id, msg: 'Schlagwörter gespeichert' };
     }
     if (job.kind === 'restore') {
       // 1.9.0: aus dem Papierkorb holen – note.json frisch lesen, nur „trashed“ leeren (Änderungsdatum bleibt, wie in der PC-App);
@@ -6772,7 +6901,7 @@ const Outbox = (() => {
     } finally { busy = false; render(); }
     if (err && err.auth) { toast('Die Anmeldung bei pCloud ist abgelaufen. Wartende Änderungen bleiben auf diesem Gerät und werden nach der Anmeldung übertragen.', 9000); logout(true); return; }
     if (done.length) {
-      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben' && !d.msg.startsWith('Verschoben nach') && !d.msg.startsWith('Wiederhergestellt in'));
+      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben' && !d.msg.startsWith('Verschoben nach') && !d.msg.startsWith('Wiederhergestellt in') && d.msg !== 'Schlagwörter gespeichert');
       toast(special ? special.msg : done.length === 1 ? 'Wartende Änderung wurde bei pCloud gespeichert.' : `${done.length} wartende Änderungen wurden bei pCloud gespeichert.`, special ? 10000 : 4000);
       await syncFresh();
       if (done.length === 1 && S.notes.has(done[0].id) && (!isMobile() || document.body.classList.contains('show-note'))) openNote(done[0].id, { noHistory: true, keepScroll: true });
@@ -6785,7 +6914,7 @@ const Outbox = (() => {
   }
 
   // ------------------------------------------------------------ Anzeige
-  const kindText = (j) => (j.kind === 'restore' ? 'Aus dem Papierkorb wiederherstellen' : j.kind === 'move' ? 'Verschieben nach „' + (nbShort(S.notebooks.find((b) => b.id === j.notebookId)) || 'Notizbuch') + '“' : j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
+  const kindText = (j) => (j.kind === 'tags' ? 'Schlagwörter ändern' : j.kind === 'restore' ? 'Aus dem Papierkorb wiederherstellen' : j.kind === 'move' ? 'Verschieben nach „' + (nbShort(S.notebooks.find((b) => b.id === j.notebookId)) || 'Notizbuch') + '“' : j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
   function render() {
     const el = $('#outbox');
     if (!el) return;
@@ -6838,7 +6967,37 @@ const Outbox = (() => {
     addEventListener('offline', render);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && navigator.onLine !== false) flush(); });
   }
-  return { load, put, del, run, flush, list, count, pendingEdit, pendingMove, pendingRestore, bind, render, showDialog, get loaded() { return loaded; } };
+  return { load, put, del, run, flush, list, count, pendingEdit, pendingMove, pendingRestore, pendingTags, bind, render, showDialog, get loaded() { return loaded; } };
+})();
+
+// ---------------------------------------------------------------- 1.9.2: neues Schlagwort (auch am iPhone)
+// Schreibt tags.json neu: vorher frisch aus pCloud gelesen, Eintrag wie die PC-App ({ id, name, parentId: null },
+// Kommas im Namen werden zu Leerzeichen, Einrückung 1). Gibt es den Namen schon, wird das vorhandene verwendet. Nur mit Verbindung.
+const TagNew = (() => {
+  async function create(name) {
+    name = String(name || '').trim().replace(/,/g, ' ').replace(/\s+/g, ' ');
+    if (!name) throw new Error('Bitte einen Namen eingeben.');
+    if (navigator.onLine === false) throw new ApiError(-1, 'Neue Schlagwörter lassen sich nur mit Verbindung zu pCloud anlegen.');
+    const root = await API.call('listfolder', { path: S.root, timeformat: 'timestamp' });
+    const f = (root.metadata.contents || []).find((x) => !x.isfolder && x.name === 'tags.json');
+    let arr = [];
+    if (f) {
+      const z = await getFiles([f], () => 'tags.json');
+      try { arr = JSON.parse(u8text(z['tags.json'] || new Uint8Array())); } catch { arr = null; }
+      if (!Array.isArray(arr)) throw new Error('tags.json konnte nicht gelesen werden – nichts geändert.');
+    }
+    const dup = arr.find((t) => fold(t.name) === fold(name));
+    if (dup) { S.tags = arr; renderSide(); return { tag: dup, existed: true }; }
+    const tag = { id: Scanner.newId(), name, parentId: null };
+    arr.push(tag);
+    await Scanner.upload(root.metadata.folderid, 'tags.json', new Blob([JSON.stringify(arr, null, 1)], { type: 'application/json' }));
+    S.tags = arr;
+    if (Cache.enabled) { const meta = await Cache.getKv('meta'); if (meta && Array.isArray(meta.tags)) { meta.tags = arr; meta.sig = ''; await Cache.setKv('meta', meta); } }
+    if (typeof Search !== 'undefined' && Search.reset) Search.reset();
+    renderSide();
+    return { tag, existed: false };
+  }
+  return { create };
 })();
 
 // ---------------------------------------------------------------- 1.9.0: neues Notizbuch (auch am iPhone)
