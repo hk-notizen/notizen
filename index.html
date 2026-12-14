@@ -384,6 +384,18 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .sh-url{width:100%;font-size:14px!important;padding:8px 10px;border:1px solid #cfd4d9;border-radius:8px;background:#f8f9fa}
 .sh-row{flex-wrap:wrap}
 .sh-wait{color:var(--m);font-size:14px}
+
+/* 1.9.4: Übersicht Lese-Links */
+#shlist{max-height:60vh;overflow:auto;-webkit-overflow-scrolling:touch}
+.shl-item{border-bottom:1px solid #e3e6e8;padding:10px 0}
+.shl-item:last-child{border-bottom:0}
+.shl-t{font-weight:600;font-size:15px;word-break:break-word}
+.shl-s{color:var(--m);font-size:13px;margin:2px 0 6px}
+.shl-acts{flex-wrap:wrap;gap:6px;margin-top:0}
+.shl-acts .btn{padding:6px 10px;font-size:13px}
+.shl-q{width:100%;font-size:14px}
+.shl-item .sh-url{margin-top:6px}
+#toast{cursor:pointer}
 </style>
 </head>
 <body>
@@ -2467,7 +2479,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.3';
+const VERSION = '1.9.4';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3981,10 +3993,11 @@ function progress(f) {
   else b.style.width = Math.round(f * 100) + '%';
 }
 let toastTimer = null;
-function toast(msg, ms = 2600) {
+function toast(msg, ms = 6000) {
   let t = $('#toast');
-  if (!t) { t = document.createElement('div'); t.id = 'toast'; t.className = 'toast'; document.body.append(t); }
+  if (!t) { t = document.createElement('div'); t.id = 'toast'; t.className = 'toast'; document.body.append(t); t.addEventListener('click', () => { clearTimeout(toastTimer); t.classList.add('hidden'); }); }
   t.textContent = msg; t.classList.remove('hidden');
+  ms = Math.max(ms || 0, 6000); // 1.9.4: Hinweise mindestens 6 s sichtbar (Heiko 14.12.); Antippen schließt
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
 }
 function setStatus(msg, isErr) {
@@ -4171,7 +4184,9 @@ function renderSide() {
     for (const x of ss) h += `<div class="side-item" data-search="${esc(x.query || x.q)}"><span class="ic">🔎</span><span class="lbl">${esc(x.name || x.query || x.q)}</span></div>`;
     h += '</div>';
   }
-  h += '<div class="side-sec">' + item('trash', undefined, '🗑', 'Papierkorb', trashCnt) + '</div>';
+  h += '<div class="side-sec">' + item('trash', undefined, '🗑', 'Papierkorb', trashCnt)
+    + (API.auth && !Reader.code ? '<div class="side-item" id="sharesbtn" title="Alle Lese-Links ansehen und beenden"><span class="ic">👁</span><span class="lbl">Lese-Links</span></div>' : '') // 1.9.4
+    + '</div>';
   const focusId = ['nbfilter', 'tagfilter'].includes(document.activeElement?.id) ? document.activeElement.id : null; // 1.9.1: auch Schlagwort-Suche
   const pos = focusId ? document.activeElement.selectionStart : null;
   host.innerHTML = h;
@@ -4886,6 +4901,12 @@ function bind() {
     e.preventDefault(); e.stopPropagation();
     S.tagFilter = ''; renderSide();
     const i = $('#tagfilter'); if (i) { i.focus(); try { i.setSelectionRange(0, 0); } catch {} }
+  }, true);
+  // 1.9.4: „👁 Lese-Links“ – Übersicht aller Lesefreigaben
+  $('#sidebody').addEventListener('click', (e) => {
+    if (!e.target.closest('#sharesbtn')) return;
+    e.preventDefault(); e.stopPropagation();
+    closeSide(); ShareWeb.overview();
   }, true);
   // 1.9.0: „＋ Neues Notizbuch“ in der Seitenleiste
   $('#sidebody').addEventListener('click', (e) => {
@@ -7230,8 +7251,55 @@ const ShareWeb = (() => {
     };
     find(id).then((s) => (s ? showShare(s, false) : showNew()), (e) => { fail(e); box.innerHTML = '<div class="row"><button class="btn light" data-close>Schließen</button></div>'; });
   }
+  /** 1.9.4: Übersicht aller Lese-Links (auch die von der PC-App angelegten), mit Teilen/Kopieren/Ansehen/Beenden */
+  function overview() {
+    if (navigator.onLine === false) { toast('Die Lese-Links lassen sich nur mit Verbindung zu pCloud anzeigen.'); return; }
+    const ovr = dialog_(`<h2>Lese-Links</h2>
+      <p style="margin:0 0 8px;font-size:14px">Wer einen dieser Links hat, kann die Notiz bzw. das Notizbuch ohne Anmeldung <b>lesen</b>, aber nicht ändern.</p>
+      <div id="shlist"><p class="sh-wait">Wird geladen …</p></div>
+      <div class="nn-err" id="sherr"></div>
+      <div class="row"><button class="btn light" data-close>Schließen</button></div>`, () => {});
+    const box = $('#shlist', ovr), err = $('#sherr', ovr);
+    const fail = (e) => { console.error(e); if (e.auth) { ovr.remove(); logout(true); return; } err.textContent = 'Nicht möglich: ' + e.message + (isNetError(e) ? ' Bitte mit Verbindung erneut versuchen.' : ''); };
+    let list = [];
+    const render = () => {
+      const l = list.filter((s) => s && s.code).sort((a, b) => (b.created || 0) - (a.created || 0));
+      if (!l.length) { box.innerHTML = '<p class="sh-wait">Zurzeit gibt es keine Lese-Links.</p>'; return; }
+      box.innerHTML = l.map((s) => `<div class="shl-item" data-t="${esc(s.token)}">
+        <div class="shl-t">${esc(s.title || 'Ohne Titel')}</div>
+        <div class="shl-s">${s.type === 'notebook' ? 'Notizbuch' : 'Notiz'} · freigegeben am ${fmtDate(s.created)}</div>
+        <div class="row shl-acts">${navigator.share ? '<button class="btn light" data-a="share">Teilen …</button>' : ''}<button class="btn light" data-a="copy">Link kopieren</button><button class="btn light" data-a="open">Ansehen</button><button class="btn light danger" data-a="end">Beenden</button></div></div>`).join('');
+    };
+    const load = () => index().then((ix) => { list = ix.list; render(); }, (e) => { box.innerHTML = ''; fail(e); });
+    box.addEventListener('click', async (e) => {
+      const b = e.target.closest('button[data-a]');
+      if (!b) return;
+      const it = b.closest('.shl-item');
+      const s = list.find((x) => x.token === it.dataset.t);
+      if (!s) return;
+      const url = urlOf(s), a = b.dataset.a;
+      err.textContent = '';
+      if (a === 'share') navigator.share({ title: s.title || 'Notiz', text: (s.title || 'Notiz') + ' (nur lesen)', url }).catch(() => {});
+      else if (a === 'copy') {
+        try { await navigator.clipboard.writeText(url); toast('Link kopiert – zum Einfügen z. B. in WhatsApp gedrückt halten → „Einsetzen“.', 8000); }
+        catch {
+          if (!it.querySelector('.sh-url')) it.insertAdjacentHTML('beforeend', `<input type="text" class="sh-url" readonly value="${esc(url)}">`);
+          const inp = it.querySelector('.sh-url'); inp.focus(); inp.select(); try { inp.setSelectionRange(0, url.length); } catch {}
+          toast('Link markiert – jetzt über „Kopieren“ kopieren.', 8000);
+        }
+      } else if (a === 'open') window.open(url, '_blank', 'noopener');
+      else if (a === 'end') it.querySelector('.shl-acts').innerHTML = '<span class="shl-q">Wirklich beenden? Der Link funktioniert danach nicht mehr.</span><button class="btn light" data-a="no">Abbrechen</button><button class="btn danger-fill" data-a="yes">Freigabe beenden</button>';
+      else if (a === 'no') render();
+      else if (a === 'yes') {
+        b.disabled = true; b.textContent = 'Wird beendet …';
+        try { await revoke(s); toast('Freigabe beendet – der Link funktioniert nicht mehr.', 8000); await load(); }
+        catch (e2) { fail(e2); render(); }
+      }
+    });
+    load();
+  }
   const dialog_ = (h, f) => window.dialog(h, f);
-  return { create, revoke, find, index, dialog, urlOf };
+  return { create, revoke, find, index, dialog, overview, urlOf };
 })();
 </script>
 </body>
