@@ -2484,7 +2484,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.5';
+const VERSION = '1.9.6';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -4068,11 +4068,21 @@ function jumpToNb(id) {
   if (!nb) return;
   if (isMobile() && history.state?.note) history.back();
   $('#q').value = ''; S.q = '';
+  // Seitenleiste: Notizbuch sichtbar machen (Notizbuch-Suche leeren, Stapel bzw. Arbeitsbereich aufklappen)
+  S.nbFilter = '';
+  if (nb.stack) S.openStacks.add(nb.stack);
+  if (nb.wsHome) { const w = Ws.ofNb(nb); if (w) S.openStacks.add('ws:' + w.id); }
+  store.set('openStacks', [...S.openStacks]);
   setView({ type: 'notebook', id: nb.id });
+  if (!isMobile()) sideToActive();
   const i = S.result ? S.result.list.findIndex((n) => n.id === id) : -1;
   if (i >= S.shown) { S.shown = i + 1; renderList(); }
   const el = $(`.note-item[data-id="${id}"]`);
   if (el) { $$('.note-item.active').forEach((e) => e.classList.remove('active')); el.classList.add('active'); el.scrollIntoView({ block: 'center' }); }
+}
+/** 1.9.5: Seitenleiste zum markierten Eintrag rollen (der letzte ist der im Abschnitt „Notizbücher“) */
+function sideToActive() {
+  requestAnimationFrame(() => { const a = $$('#sidebody .side-item.active'); if (a.length) a[a.length - 1].scrollIntoView({ block: 'center' }); });
 }
 function refreshNbLine(id) {
   if (S.current !== id) return;
@@ -4946,7 +4956,7 @@ function bind() {
     S.nbFilter = ''; renderSide();
     const i = $('#nbfilter'); if (i) { i.focus(); try { i.setSelectionRange(0, 0); } catch {} }
   }, true);
-  $('#menubtn').addEventListener('click', () => document.body.classList.add('side-open'));
+  $('#menubtn').addEventListener('click', () => { document.body.classList.add('side-open'); sideToActive(); }); // 1.9.5: zum markierten Notizbuch rollen
   $('.side-shade').addEventListener('click', closeSide);
   $('#syncbtn').addEventListener('click', () => sync(true));
   $('#setbtn').addEventListener('click', showSettings);
