@@ -396,6 +396,11 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .shl-q{width:100%;font-size:14px}
 .shl-item .sh-url{margin-top:6px}
 #toast{cursor:pointer}
+
+/* 1.9.5: Notizbuch antippbar (Sprung ins Notizbuch) */
+.nb-line .nb-jump{color:#1f8a5b;cursor:pointer;text-decoration:underline;text-decoration-color:rgba(31,138,91,.35);text-underline-offset:3px}
+.nb-line .nb-jump:active{opacity:.6}
+#crumb{cursor:pointer}
 </style>
 </head>
 <body>
@@ -2479,7 +2484,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.4';
+const VERSION = '1.9.5';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -4053,9 +4058,22 @@ function nbLine(id, rec, nb) {
   if (Reader.code || rec.trashed || !API.auth) return '';
   const pend = typeof Outbox !== 'undefined' ? (Outbox.pendingMove(id) || Outbox.pendingEdit(id)) : null;
   const to = pend && pend.notebookId !== rec.notebookId ? S.notebooks.find((b) => b.id === pend.notebookId) : null;
-  return `<div class="nb-line"><span class="nb-ico" aria-hidden="true">📁</span><span class="nb-name">${esc(nbPath(nb) || 'ohne Notizbuch')}${to ? ` <i>(wird verschoben nach „${esc(nbShort(to))}“ – wartet auf das Speichern)</i>` : ''}</span><button class="nb-move" type="button" id="movebtn" title="Notiz in ein anderes Notizbuch verschieben">Verschieben</button></div>`;
+  return `<div class="nb-line"><span class="nb-ico" aria-hidden="true">📁</span><span class="nb-name${nb ? ' nb-jump' : ''}"${nb ? ' role="link" tabindex="0" title="Zum Notizbuch springen"' : ''}>${esc(nbPath(nb) || 'ohne Notizbuch')}${to ? ` <i>(wird verschoben nach „${esc(nbShort(to))}“ – wartet auf das Speichern)</i>` : ''}</span><button class="nb-move" type="button" id="movebtn" title="Notiz in ein anderes Notizbuch verschieben">Verschieben</button></div>`;
 }
 /** 1.8.2: Notizbuch-Zeile und Pfad oben neu anzeigen, ohne die Notiz neu zu laden (geht auch ohne Verbindung) */
+/** 1.9.5: Sprung aus der Notizansicht ins Notizbuch der Notiz (wie PC 1.12.6): Suche leeren, Notizbuch zeigen, Notiz markieren */
+function jumpToNb(id) {
+  const rec = S.notes.get(id);
+  const nb = rec && S.notebooks.find((b) => b.id === rec.notebookId);
+  if (!nb) return;
+  if (isMobile() && history.state?.note) history.back();
+  $('#q').value = ''; S.q = '';
+  setView({ type: 'notebook', id: nb.id });
+  const i = S.result ? S.result.list.findIndex((n) => n.id === id) : -1;
+  if (i >= S.shown) { S.shown = i + 1; renderList(); }
+  const el = $(`.note-item[data-id="${id}"]`);
+  if (el) { $$('.note-item.active').forEach((e) => e.classList.remove('active')); el.classList.add('active'); el.scrollIntoView({ block: 'center' }); }
+}
 function refreshNbLine(id) {
   if (S.current !== id) return;
   const rec = S.notes.get(id), el = $('#notehost .nb-line');
@@ -4902,6 +4920,9 @@ function bind() {
     S.tagFilter = ''; renderSide();
     const i = $('#tagfilter'); if (i) { i.focus(); try { i.setSelectionRange(0, 0); } catch {} }
   }, true);
+  // 1.9.5: Notizbuch-Zeile bzw. Pfad oben antippen → ins Notizbuch springen
+  $('#notehost').addEventListener('click', (e) => { if (e.target.closest('.nb-jump') && S.current) { e.preventDefault(); jumpToNb(S.current); } });
+  $('#crumb').addEventListener('click', () => { if (S.current && !Reader.code && $('#crumb').textContent.trim()) jumpToNb(S.current); });
   // 1.9.4: „👁 Lese-Links“ – Übersicht aller Lesefreigaben
   $('#sidebody').addEventListener('click', (e) => {
     if (!e.target.closest('#sharesbtn')) return;
