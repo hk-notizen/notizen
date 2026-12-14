@@ -340,6 +340,26 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .nbf-wrap .nb-filter::-webkit-search-cancel-button{-webkit-appearance:none;display:none}
 .nbf-clear{position:absolute;right:2px;top:50%;transform:translateY(-50%);width:36px;height:34px;border:0;background:transparent;color:#c9d2d7;font-size:17px;line-height:1;border-radius:6px;cursor:pointer;-webkit-tap-highlight-color:rgba(255,255,255,.15)}
 .nbf-clear:hover,.nbf-clear:active{background:rgba(255,255,255,.12);color:#fff}
+
+/* 1.9.0: ohne Verbindung, Papierkorb, neues Notizbuch */
+.offbar{background:#eceff1;color:#37474f;border-bottom:1px solid #d5dbdf;padding:7px 12px;font-size:13px;line-height:1.35}
+.off-hint{background:#eceff1;border:1px solid #d5dbdf;color:#37474f;border-radius:8px;padding:8px 10px;font-size:13px;margin:0 0 12px}
+.trash-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.trash-acts .btn{padding:7px 14px;font-size:14px}
+.trash-acts i{font-style:normal;color:#b45309}
+.side-item.nb-new{color:#c9d2d7}
+.side-item.nb-new .ic{font-weight:700}
+.mv-item.mv-new,.sc-nbi.sc-new{color:var(--accent);font-weight:600}
+.nn-list{max-height:34vh}
+.nn-wrap{position:relative}
+.nn-wrap input{width:100%;padding-right:40px;font-size:16px}
+.nn-wrap input::-webkit-search-cancel-button{-webkit-appearance:none;display:none}
+.nn-clear{position:absolute;right:2px;top:50%;transform:translateY(-50%);width:36px;height:34px;border:0;background:transparent;color:#6b7280;font-size:17px;line-height:1;border-radius:6px;cursor:pointer}
+.nn-name{font-size:16px!important}
+.nn-err{color:#c2382b;font-size:13px;min-height:1em;margin-top:6px}
+.btn.danger-fill{background:#c2382b;border-color:#c2382b;color:#fff}
+.dialog input[type=search]{width:100%;padding:8px 10px;border:1px solid #cfd4d9;border-radius:8px}
+.overlay.ov-top{z-index:120}
 </style>
 </head>
 <body>
@@ -379,6 +399,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
   <section id="list">
     <div class="list-top">
       <div class="outbox hidden" id="outbox" role="button" title="Auf diesem Gerät gespeicherte Änderungen anzeigen"></div>
+      <div class="offbar hidden" id="offbar"></div>
       <div class="list-head"><button class="icon-btn only-narrow" id="menubtn" title="Notizbücher">☰</button><h2 id="listtitle">Alle Notizen</h2><button class="icon-btn link-btn hidden" id="nblinkbtn" title="Link zu diesem Notizbuch kopieren (zum Einfügen in andere Apps)">🔗</button><button class="newbtn" id="newbtn" title="Neue Notiz anlegen">＋ Neu</button></div>
       <div class="search"><span>🔍</span><input id="q" type="search" placeholder="Notizen durchsuchen" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"><button class="icon-btn" id="qclear" title="Suche leeren">✕</button></div>
       <div class="list-meta"><span id="count"></span>
@@ -2422,7 +2443,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.8.4';
+const VERSION = '1.9.0';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -2750,8 +2771,14 @@ const Cache = {
     if (this.db) return this.db;
     this.db = await new Promise((res) => {
       try {
-        const rq = indexedDB.open('notizen-web', 1);
-        rq.onupgradeneeded = () => { rq.result.createObjectStore('notes', { keyPath: 'id' }); rq.result.createObjectStore('kv'); };
+        // 1.9.0: Version 2 – zusätzlich „docs“ (zuletzt geöffnete Notizen mit Anhängen, zum Lesen ohne Verbindung)
+        const rq = indexedDB.open('notizen-web', 2);
+        rq.onupgradeneeded = () => {
+          const db = rq.result;
+          if (!db.objectStoreNames.contains('notes')) db.createObjectStore('notes', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
+        };
         rq.onsuccess = () => res(rq.result);
         rq.onerror = () => res(null);
       } catch { res(null); }
@@ -2783,6 +2810,65 @@ const Cache = {
     await new Promise((res) => { try { const r = indexedDB.deleteDatabase('notizen-web'); r.onsuccess = r.onerror = r.onblocked = () => res(); } catch { res(); } });
   },
 };
+
+// ---------------------------------------------------------------- 1.9.0: Lesen ohne Verbindung
+/** Fehler wegen fehlender Verbindung (nicht: Anmeldung abgelaufen, Notiz fehlt) */
+const isNetError = (e) => !!e && !e.auth && (navigator.onLine === false || e.code === -1 || e.code === -4 || /fetch|network|load failed|internetverbindung/i.test(e.message || ''));
+/** Zuletzt geöffnete Notizen samt Inhalt und Anhängen (bis 15 MB je Anhang) auf dem Gerät – nur bei
+ *  „Auf diesem Gerät angemeldet bleiben“. Höchstens MAX_NOTES Notizen bzw. MAX_BYTES; die am längsten nicht
+ *  geöffneten fallen zuerst heraus. Liste (Kennung, Größe, Zeit) in kv „docsIndex“, Daten im Speicher „docs“. */
+const Docs = {
+  MAX_NOTES: 60, MAX_BYTES: 150 * 1048576, MAX_NOTE: 40 * 1048576,
+  _q: Promise.resolve(),
+  _serial(fn) { const p = this._q.then(fn, fn); this._q = p.catch(() => {}); return p; },
+  async index() { const x = Cache.enabled ? await Cache.getKv('docsIndex') : null; return Array.isArray(x) ? x : []; },
+  async get(id) { if (!Cache.enabled) return null; const r = await Cache.tx('docs', 'readonly', (s) => s.get(id)); return r && r.id === id && Array.isArray(r.files) ? r : null; },
+  put(id, sig, html, files, L) {
+    if (!Cache.enabled) return Promise.resolve();
+    return this._serial(async () => {
+      const list = [];
+      let bytes = (html || '').length * 2;
+      for (const [name, u8] of files) { list.push({ name, data: u8 }); bytes += u8.byteLength || 0; }
+      let idx = (await this.index()).filter((x) => x.id !== id);
+      if (bytes > this.MAX_NOTE) { await Cache.tx('docs', 'readwrite', (s) => s.delete(id)); await Cache.setKv('docsIndex', idx); return; }
+      idx.unshift({ id, bytes, at: Date.now() });
+      const keep = [], drop = [];
+      let total = 0;
+      for (const x of idx) { if (keep.length < this.MAX_NOTES && total + x.bytes <= this.MAX_BYTES) { keep.push(x); total += x.bytes; } else drop.push(x.id); }
+      // L = Dateiliste der Notiz (Ordner, Prüfmerkmale): damit lässt sie sich nach einem Start ohne Verbindung auch bearbeiten/verschieben
+      const Lc = L ? JSON.parse(JSON.stringify(L)) : null;
+      await Cache.tx('docs', 'readwrite', (s) => { s.put({ id, sig, html, files: list, bytes, at: Date.now(), L: Lc }); drop.forEach((d) => s.delete(d)); });
+      await Cache.setKv('docsIndex', keep);
+    });
+  },
+  /** als zuletzt geöffnet vermerken (ohne die Daten neu zu schreiben) */
+  touch(id) {
+    if (!Cache.enabled) return Promise.resolve();
+    return this._serial(async () => {
+      const idx = await this.index();
+      const i = idx.findIndex((x) => x.id === id);
+      if (i < 0) return;
+      const [x] = idx.splice(i, 1); x.at = Date.now(); idx.unshift(x);
+      await Cache.setKv('docsIndex', idx);
+    });
+  },
+  del(id) {
+    if (!Cache.enabled) return Promise.resolve();
+    return this._serial(async () => {
+      await Cache.tx('docs', 'readwrite', (s) => s.delete(id));
+      await Cache.setKv('docsIndex', (await this.index()).filter((x) => x.id !== id));
+    });
+  },
+  async stats() { const idx = await this.index(); return { count: idx.length, bytes: idx.reduce((s, x) => s + (x.bytes || 0), 0) }; },
+};
+/** Hinweisbalken „Ohne Verbindung“ über der Notizliste */
+function updOffline() {
+  const el = $('#offbar');
+  if (!el) return;
+  const off = !Reader.code && !!API.auth && (navigator.onLine === false || !!S.offline);
+  el.classList.toggle('hidden', !off);
+  if (off) el.textContent = '📴 Ohne Verbindung – angezeigt wird der zuletzt geladene Stand' + (S.lastSync ? ' (' + fmtDateTime(S.lastSync) + ')' : '') + '. Zuletzt geöffnete Notizen sind lesbar.';
+}
 
 // ---------------------------------------------------------------- Notiz-HTML auswerten
 const BLOCK = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'BR', 'PRE', 'BLOCKQUOTE', 'TABLE', 'UL', 'OL', 'HR', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'SUMMARY', 'DETAILS', 'DL', 'DT', 'DD', 'FIGURE', 'FIGCAPTION']);
@@ -3341,6 +3427,8 @@ async function syncFresh() {
 }
 async function sync(manual = false) {
   if (S.syncing || !API.auth) return;
+  // 1.9.0: erkennbar offline (z. B. Flugmodus) – keinen Versuch starten; iOS zeigt sonst „Flugmodus ausschalten …“
+  if (navigator.onLine === false) { S.offline = true; updOffline(); setStatus('Ohne Verbindung', true); if (manual) toast('Gerade keine Verbindung – angezeigt wird der zuletzt geladene Stand.', 5000); return; }
   S.syncing = true;
   setStatus('Abgleich mit pCloud …');
   progress(0.03);
@@ -3353,6 +3441,8 @@ async function sync(manual = false) {
     if (!by('notizen-ablage.json')) throw new ApiError(-3, `Im pCloud-Ordner „${S.root}“ liegt keine Notizen-Ablage (Datei notizen-ablage.json fehlt).`);
     const notesF = items.find((x) => x.isfolder && x.name === 'notes');
     S.notesFolderId = notesF ? notesF.folderid : null;
+    S.rootFolderId = root.metadata.folderid; // 1.9.0: für notebooks.json (neues Notizbuch)
+    if (S.offline) { S.offline = false; updOffline(); }
     // Notizbücher, Schlagwörter, gespeicherte Suchen, Einstellungen
     const metaFiles = ['notebooks.json', 'tags.json', 'searches.json', 'settings.json', 'workspaces.json'].map(by).filter(Boolean);
     const metaSig = metaFiles.map((f) => f.name + fsig(f)).join('|');
@@ -3474,6 +3564,8 @@ async function sync(manual = false) {
   } catch (e) {
     console.error(e);
     if (e.auth) { logout(true); return; }
+    // 1.9.0: ohne Verbindung mit dem gespeicherten Stand weiterarbeiten (Balken über der Liste); bei Netzrückkehr neu abgleichen
+    if (isNetError(e)) { S.offline = true; updOffline(); setStatus('Ohne Verbindung', true); if (manual) toast('Gerade keine Verbindung – angezeigt wird der zuletzt geladene Stand.', 5000); return; }
     setStatus(e.message, true);
     if (manual || !S.notes.size) toast(e.message, 6000);
   } finally {
@@ -4001,6 +4093,8 @@ function renderSide() {
   h += `<div class="side-sec"><h3>Notizbücher <span>${visNb.length}</span></h3>`;
   // 1.8.4: Suchfeld immer (Heikos Regel 30.11.), mit „✕“ zum Leeren
   h += `<div class="nbf-wrap"><input class="nb-filter" id="nbfilter" type="search" placeholder="Notizbuch suchen …" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.nbFilter)}">${S.nbFilter ? '<button type="button" class="nbf-clear" id="nbclear" title="Suche löschen" aria-label="Suche löschen">✕</button>' : ''}</div>`;
+  // 1.9.0: neues Notizbuch anlegen (nicht bei Lesefreigaben)
+  if (API.auth && !Reader.code) h += `<div class="side-item nb-new" id="nbnewbtn" title="Neues Notizbuch anlegen"><span class="ic">＋</span><span class="lbl">Neues Notizbuch</span></div>`;
   const entries = [...[...stacks.keys()].map((k) => ({ stack: k })), ...loose.map((b) => ({ nb: b }))]
     .sort((a, b) => (a.stack || a.nb.name).localeCompare(b.stack || b.nb.name, 'de', { numeric: true, sensitivity: 'base' }));
   for (const e of entries) {
@@ -4129,11 +4223,12 @@ async function openNote(id, opt = {}) {
     <div class="meta-line"><span>Geändert ${fmtDateTime(rec.updated)}</span><span>Erstellt ${fmtDateTime(rec.created)}</span>${rec.author ? `<span>Autor: ${esc(rec.author)}</span>` : ''}${mail}${src}</div>
     ${nbLine(id, rec, nb)}
     ${tags.length ? `<div class="tags">${tags.map((t) => `<span class="tag" data-tag="${esc(t.id)}">#${esc(t.name)}</span>`).join('')}</div>` : ''}
-    ${rec.trashed ? `<div class="trash-hint">Diese Notiz liegt im Papierkorb (seit ${fmtDate(rec.trashed)}).</div>` : ''}
+    ${rec.trashed ? trashHint(id, rec) : ''}
     <div class="body-host"><div class="loading">Inhalt wird aus pCloud geladen …</div></div></div>`;
   $('#noview').classList.add('hidden');
   $('#notehost').classList.remove('hidden');
   $('#movebtn')?.addEventListener('click', () => Editor.moveDialog(id)); // 1.8.2
+  bindTrashActs(id); // 1.9.0
   $('#crumb').classList.toggle('has-nbline', !!$('#notehost .nb-line')); // 1.8.3: am iPhone steht der volle Pfad in der Notizbuch-Zeile
   scroller.scrollTop = keepTop;
   try {
@@ -4144,21 +4239,34 @@ async function openNote(id, opt = {}) {
     const LIMIT = 15 * 1048576;
     const want = [L.files['content.html'], ...L.res.filter((f) => f.size <= LIMIT)].filter(Boolean);
     const contentF = L.files['content.html'];
-    const z = await getFiles(want, (f) => (f === contentF ? 'content.html' : f.name.normalize('NFC')), { timeout: 180000 });
-    if (seq !== openSeq) return;
-    // Dateien den Namen aus der Liste zuordnen (ersatzweise über die Größe)
-    const files = new Map();
-    const unmatched = [];
     const byName = new Map(L.res.map((f) => [f.name.normalize('NFC'), f]));
-    for (const [k, v] of Object.entries(z)) {
-      if (k === 'content.html') continue;
-      if (byName.has(k)) files.set(k, v); else unmatched.push([k, v]);
-    }
-    for (const [, v] of unmatched) {
-      const cand = L.res.filter((f) => !files.has(f.name.normalize('NFC')) && f.size === v.length);
-      if (cand.length === 1) files.set(cand[0].name.normalize('NFC'), v);
-    }
     const big = new Map(L.res.filter((f) => f.size > LIMIT).map((f) => [f.name.normalize('NFC'), f]));
+    // 1.9.0: unverändert auf dem Gerät gespeichert → von dort (schneller, kein Netz nötig)
+    const docSig = want.map(fsig).join('|');
+    const doc = await Docs.get(id).catch(() => null);
+    if (seq !== openSeq) return;
+    let files, html0;
+    if (doc && doc.sig === docSig) {
+      files = new Map(doc.files.map((f) => [f.name, f.data]));
+      html0 = doc.html;
+      Docs.touch(id).catch(() => {});
+    } else {
+      const z = await getFiles(want, (f) => (f === contentF ? 'content.html' : f.name.normalize('NFC')), { timeout: 180000 });
+      if (seq !== openSeq) return;
+      // Dateien den Namen aus der Liste zuordnen (ersatzweise über die Größe)
+      files = new Map();
+      const unmatched = [];
+      for (const [k, v] of Object.entries(z)) {
+        if (k === 'content.html') continue;
+        if (byName.has(k)) files.set(k, v); else unmatched.push([k, v]);
+      }
+      for (const [, v] of unmatched) {
+        const cand = L.res.filter((f) => !files.has(f.name.normalize('NFC')) && f.size === v.length);
+        if (cand.length === 1) files.set(cand[0].name.normalize('NFC'), v);
+      }
+      html0 = z['content.html'] ? u8text(z['content.html']) : '';
+      Docs.put(id, docSig, html0, files, L).catch((e) => console.warn('Docs', e));
+    }
     revokeBlobs();
     const urlCache = new Map();
     const urlFor = (name) => {
@@ -4170,7 +4278,7 @@ async function openNote(id, opt = {}) {
       blobUrls.push(u); urlCache.set(name, u);
       return u;
     };
-    let html = z['content.html'] ? u8text(z['content.html']) : '';
+    let html = html0;
     // 1.8.0: wartet für diese Notiz eine Änderung auf das Speichern, diese Fassung zeigen
     const pend = Outbox.pendingEdit(id);
     if (pend && !pend.trash) { html = pend.html; pendHint(pend); }
@@ -4180,15 +4288,73 @@ async function openNote(id, opt = {}) {
   } catch (e) {
     if (seq !== openSeq) return;
     if (e.auth) { logout(true); return; }
-    // 1.8.0: ohne Verbindung wenigstens die auf dem Gerät wartende Fassung zeigen (ohne Bilder)
+    // 1.9.0: ohne Verbindung die auf dem Gerät gespeicherte Fassung zeigen (zuletzt geöffnete Notizen)
+    const doc = isNetError(e) ? await Docs.get(id).catch(() => null) : null;
+    if (seq !== openSeq) return;
     const pend = Outbox.pendingEdit(id);
+    if (doc) {
+      const files = new Map(doc.files.map((f) => [f.name, f.data]));
+      if (doc.L && !S.listing.has(id)) S.listing.set(id, doc.L); // Bearbeiten/Verschieben ohne Verbindung (Ausgang)
+      revokeBlobs();
+      const urlCache = new Map();
+      const urlFor = (name) => {
+        name = String(name).normalize('NFC');
+        if (urlCache.has(name)) return urlCache.get(name);
+        const u8 = files.get(name);
+        if (!u8) return null;
+        const u = URL.createObjectURL(new Blob([u8], { type: mimeOf(name) }));
+        blobUrls.push(u); urlCache.set(name, u);
+        return u;
+      };
+      const html = pend && !pend.trash ? pend.html : doc.html;
+      S.currentDoc = { id, html, urlFor };
+      const r2 = lastQuery || { terms: [], phrases: [] };
+      renderBody($('#notehost .body-host'), html, { rec, files, big: new Map(), urlFor, resByName: new Map(), terms: S.q.trim() ? r2.terms : [], phrases: S.q.trim() ? r2.phrases : [] });
+      if (pend && !pend.trash) pendHint(pend);
+      offHint(doc.at);
+      Docs.touch(id).catch(() => {});
+      if (opt.keepScroll) scroller.scrollTop = keepTop;
+      return;
+    }
+    // 1.8.0: ohne Verbindung wenigstens die auf dem Gerät wartende Fassung zeigen (ohne Bilder)
     if (pend && !pend.trash) {
       renderBody($('#notehost .body-host'), pend.html, { rec, files: new Map(), big: new Map(), urlFor: () => null, resByName: new Map(), terms: [], phrases: [] });
       pendHint(pend, 'Bilder und Anhänge erscheinen, sobald wieder eine Verbindung besteht. ');
       return;
     }
+    if (isNetError(e)) { $('#notehost .body-host').innerHTML = '<div class="loading" style="color:#c2382b">Ohne Verbindung ist diese Notiz nicht verfügbar – auf diesem Gerät sind nur zuletzt geöffnete Notizen gespeichert.</div>'; return; }
     $('#notehost .body-host').innerHTML = `<div class="loading" style="color:#c2382b">${esc(e.message || 'Fehler beim Laden.')}</div>`;
   }
+}
+/** 1.9.0: Hinweis, dass die Notiz ohne Verbindung aus dem Gerätespeicher angezeigt wird */
+function offHint(at) {
+  const host = $('#notehost .view-inner');
+  if (!host || $('.off-hint', host)) return;
+  const d = document.createElement('div');
+  d.className = 'off-hint';
+  d.textContent = `📴 Ohne Verbindung – gespeicherte Fassung vom ${fmtDateTime(at)}.`;
+  host.insertBefore(d, $('.body-host', host));
+}
+/** 1.9.0: Papierkorb – Hinweis mit „Wiederherstellen“ und „Endgültig löschen“ */
+function trashHint(id, rec) {
+  const pend = typeof Outbox !== 'undefined' ? Outbox.pendingRestore(id) : null;
+  const acts = Reader.code || !API.auth ? ''
+    : pend ? '<div class="trash-acts"><i>Wiederherstellen wartet auf das Speichern.</i></div>'
+    : '<div class="trash-acts"><button class="btn light" type="button" id="restorebtn">Wiederherstellen</button><button class="btn light danger" type="button" id="purgebtn">Endgültig löschen</button></div>';
+  return `<div class="trash-hint">Diese Notiz liegt im Papierkorb (seit ${fmtDate(rec.trashed)}).${acts}</div>`;
+}
+function bindTrashActs(id) {
+  $('#restorebtn')?.addEventListener('click', () => Editor.restore(id));
+  $('#purgebtn')?.addEventListener('click', () => Editor.purgeDialog(id));
+}
+function refreshTrashHint(id) {
+  if (S.current !== id) return;
+  const rec = S.notes.get(id), el = $('#notehost .trash-hint');
+  if (!rec || !el || !rec.trashed) return;
+  const t = document.createElement('div');
+  t.innerHTML = trashHint(id, rec);
+  el.replaceWith(t.firstElementChild);
+  bindTrashActs(id);
 }
 /** 1.8.0: Hinweis über dem Notiztext, wenn eine Änderung auf das Speichern wartet */
 function pendHint(pend, extra = '') {
@@ -4522,12 +4688,15 @@ function showSettings() {
     <label for="rootpath">Ordner der Notizen-Ablage in pCloud</label>
     <input type="text" id="rootpath" value="${esc(S.root)}">
     <p style="font-size:13px;color:#6b7280;margin:6px 0 0">${Cache.enabled ? 'Die Notiztexte werden auf diesem Gerät zwischengespeichert; beim Öffnen wird nur Geändertes nachgeladen.' : 'Auf diesem Gerät wird nichts dauerhaft gespeichert; beim nächsten Öffnen werden die Notizen neu geladen.'}</p>
+    ${Cache.enabled ? '<p style="font-size:13px;color:#6b7280;margin:4px 0 0" id="docstat">Ohne Verbindung lesbar: wird ermittelt …</p>' : ''}
     ${Links.isPc() ? `<label for="linkopen">Notiz- und Notizbuchlinks an diesem PC öffnen</label>
     <select id="linkopen"><option value="ask">Jedes Mal fragen</option><option value="app">In der Notizen-App</option><option value="web">Im Browser</option></select>` : ''}
     <div class="row"><button class="btn light" id="clearcache">Zwischenspeicher leeren</button><button class="btn light" id="logoutbtn">Abmelden</button><button class="btn" id="saveset">Übernehmen</button></div>
     <p style="font-size:12px;color:#9aa1a9;margin:14px 0 0">Notizen Web ${VERSION} · Lesen, Suchen, Bearbeiten, Erfassen (Foto und Dokumentenscanner)</p>`, (ov) => {
     const lo = $('#linkopen', ov);
     if (lo) lo.value = Links.pref();
+    // 1.9.0: zuletzt geöffnete Notizen auf dem Gerät
+    Docs.stats().then((d) => { const el = $('#docstat', ov); if (el) el.textContent = `Ohne Verbindung lesbar: ${d.count} zuletzt geöffnete Notiz${d.count === 1 ? '' : 'en'} mit Anhängen (${fmtSize(d.bytes)}, höchstens ${Docs.MAX_NOTES} bzw. ${fmtSize(Docs.MAX_BYTES)}).`; }).catch(() => {});
     // 1.7.0: Erreichbarkeit und Version des eigenen Servers
     NZ.ping().then((st) => {
       const el = $('#nzstatus', ov);
@@ -4604,6 +4773,7 @@ async function startApp() {
   }
   renderSide();
   runQuery();
+  updOffline(); // 1.9.0
   const single = Links.pending && Links.pending.type === 'note';
   if (Links.pending) Links.tryOpen();
   // Abgleich beim Öffnen nur, wenn der letzte länger als 5 Minuten zurückliegt (1.5.4: schnelles
@@ -4637,6 +4807,15 @@ function bind() {
     }
   });
   $('#sidebody').addEventListener('input', (e) => { if (e.target.id === 'nbfilter') { S.nbFilter = e.target.value; renderSide(); } });
+  // 1.9.0: „＋ Neues Notizbuch“ in der Seitenleiste
+  $('#sidebody').addEventListener('click', (e) => {
+    if (!e.target.closest('#nbnewbtn')) return;
+    e.preventDefault(); e.stopPropagation();
+    NbNew.dialog(S.nbFilter.trim(), (nb) => { S.nbFilter = ''; setView({ type: 'notebook', id: nb.id }); });
+  }, true);
+  // 1.9.0: Verbindung weg/zurück
+  addEventListener('offline', updOffline);
+  addEventListener('online', () => { updOffline(); if (S.offline && API.auth && !Reader.code) setTimeout(() => sync(), 1500); });
   // 1.8.4: „✕“ leert die Notizbuch-Suche; der Cursor bleibt im Feld (Tastatur am iPhone bleibt offen)
   $('#sidebody').addEventListener('pointerdown', (e) => { if (e.target.closest('#nbclear')) e.preventDefault(); });
   $('#sidebody').addEventListener('click', (e) => {
@@ -4719,7 +4898,15 @@ function bindResizer() {
   addEventListener('resize', () => applyListWidth(store.get('listw', null)));
 }
 
+/** 1.9.0: Service Worker (sw.js) – App startet auch ohne Verbindung; mit Verbindung immer die neueste Fassung */
+function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  const ok = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+  if (!ok) return;
+  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Service Worker', e));
+}
 function init() {
+  registerSW();
   const qs = new URLSearchParams(location.search);
   if (qs.get('api')) { API.override = qs.get('api'); sessionStorage.setItem('nw.api', JSON.stringify(API.override)); }
   else { try { API.override = JSON.parse(sessionStorage.getItem('nw.api') || 'null'); } catch {} }
@@ -5397,12 +5584,16 @@ const Scanner = (() => {
       const f = fold(inp.value.trim());
       const cur = (S.notebooks || []).find((n) => n.id === inp.dataset.id);
       const all = [...(S.notebooks || [])].sort((a, b) => nbLabel(a).localeCompare(nbLabel(b), 'de'));
-      items = (!f || (cur && inp.value === nbLabel(cur)) ? all : all.filter((n) => fold(nbLabel(n)).includes(f))).slice(0, 60);
+      const searching = !!f && !(cur && inp.value === nbLabel(cur));
+      items = (!searching ? all : all.filter((n) => fold(nbLabel(n)).includes(f))).slice(0, 60);
       sel = 0;
-      list.innerHTML = items.length ? items.map((n, i) => `<div class="sc-nbi${i === sel ? ' sel' : ''}" data-id="${esc(n.id)}">${n.stack ? `<small>${esc(n.stack)} ›</small> ` : ''}${esc(n.name)}</div>`).join('') : '<div class="sc-nbnone">Kein Notizbuch gefunden. Neue Notizbücher bitte in der PC-App anlegen.</div>';
+      // 1.9.0: neues Notizbuch direkt hier anlegen
+      const nn = searching ? `<div class="sc-nbi sc-new" data-new="1">＋ Neues Notizbuch „${esc(inp.value.trim())}“ anlegen</div>` : '';
+      list.innerHTML = (items.length ? items.map((n, i) => `<div class="sc-nbi${i === sel ? ' sel' : ''}" data-id="${esc(n.id)}">${n.stack ? `<small>${esc(n.stack)} ›</small> ` : ''}${esc(n.name)}</div>`).join('') : '<div class="sc-nbnone">Kein Notizbuch gefunden.</div>') + nn;
       list.classList.remove('hidden');
     };
     const pick = (id) => { setNotebook(id); list.classList.add('hidden'); inp.blur(); };
+    const pickNew = () => { const name = inp.value.trim(); list.classList.add('hidden'); inp.blur(); NbNew.dialog(name, (nb) => setNotebook(nb.id)); };
     inp.addEventListener('focus', () => { inp.select(); show(); });
     inp.addEventListener('input', show);
     inp.addEventListener('keydown', (e) => {
@@ -5410,7 +5601,7 @@ const Scanner = (() => {
       if (e.key === 'Enter') { e.preventDefault(); if (items[sel]) pick(items[sel].id); }
       if (e.key === 'Escape') { setNotebook(inp.dataset.id); list.classList.add('hidden'); }
     });
-    list.addEventListener('pointerdown', (e) => { const it = e.target.closest('.sc-nbi'); if (it) { e.preventDefault(); pick(it.dataset.id); } });
+    list.addEventListener('pointerdown', (e) => { const it = e.target.closest('.sc-nbi'); if (it) { e.preventDefault(); if (it.dataset.new) pickNew(); else pick(it.dataset.id); } });
     inp.addEventListener('blur', () => setTimeout(() => { if (!st.el) return; if (!list.contains(document.activeElement)) { list.classList.add('hidden'); setNotebook(inp.dataset.id); } }, 150));
   }
 
@@ -6111,12 +6302,16 @@ const Editor = (() => {
       const f = fold(inp.value.trim());
       const cur = (S.notebooks || []).find((n) => n.id === inp.dataset.id);
       const all = [...(S.notebooks || [])].sort((a, b) => nbLabel(a).localeCompare(nbLabel(b), 'de'));
-      items = (!f || (cur && inp.value === nbLabel(cur)) ? all : all.filter((n) => fold(nbLabel(n)).includes(f))).slice(0, 60);
+      const searching = !!f && !(cur && inp.value === nbLabel(cur));
+      items = (!searching ? all : all.filter((n) => fold(nbLabel(n)).includes(f))).slice(0, 60);
       sel = 0;
-      list.innerHTML = items.length ? items.map((n, i) => `<div class="sc-nbi${i === sel ? ' sel' : ''}" data-id="${esc(n.id)}">${n.stack ? `<small>${esc(n.stack)} ›</small> ` : ''}${esc(n.name)}</div>`).join('') : '<div class="sc-nbnone">Kein Notizbuch gefunden. Neue Notizbücher bitte in der PC-App anlegen.</div>';
+      // 1.9.0: neues Notizbuch direkt hier anlegen
+      const nn = searching ? `<div class="sc-nbi sc-new" data-new="1">＋ Neues Notizbuch „${esc(inp.value.trim())}“ anlegen</div>` : '';
+      list.innerHTML = (items.length ? items.map((n, i) => `<div class="sc-nbi${i === sel ? ' sel' : ''}" data-id="${esc(n.id)}">${n.stack ? `<small>${esc(n.stack)} ›</small> ` : ''}${esc(n.name)}</div>`).join('') : '<div class="sc-nbnone">Kein Notizbuch gefunden.</div>') + nn;
       list.classList.remove('hidden');
     };
     const pick = (id) => { setNotebook(id); list.classList.add('hidden'); inp.blur(); };
+    const pickNew = () => { const name = inp.value.trim(); list.classList.add('hidden'); inp.blur(); NbNew.dialog(name, (nb) => setNotebook(nb.id)); };
     inp.addEventListener('focus', () => { inp.select(); show(); });
     inp.addEventListener('input', show);
     inp.addEventListener('keydown', (e) => {
@@ -6124,7 +6319,7 @@ const Editor = (() => {
       if (e.key === 'Enter') { e.preventDefault(); if (items[sel]) pick(items[sel].id); }
       if (e.key === 'Escape') { setNotebook(inp.dataset.id); list.classList.add('hidden'); }
     });
-    list.addEventListener('pointerdown', (e) => { const it = e.target.closest('.sc-nbi'); if (it) { e.preventDefault(); pick(it.dataset.id); } });
+    list.addEventListener('pointerdown', (e) => { const it = e.target.closest('.sc-nbi'); if (it) { e.preventDefault(); if (it.dataset.new) pickNew(); else pick(it.dataset.id); } });
     inp.addEventListener('blur', () => setTimeout(() => { if (!st.el) return; list.classList.add('hidden'); setNotebook(inp.dataset.id); }, 150));
   }
 
@@ -6203,8 +6398,10 @@ const Editor = (() => {
       const draw = () => {
         const f = fold(inp.value.trim());
         items = f ? all.filter((n) => fold(nbPath(n)).includes(f)) : all;
-        box.innerHTML = items.length ? items.map((n) => `<div class="mv-item${n.id === cur ? ' cur' : ''}" data-id="${esc(n.id)}">${n.stack || Ws.ofNb(n) ? `<small>${esc(nbPath(n).slice(0, nbPath(n).length - n.name.length))}</small>` : ''}${esc(n.wsHome ? nbPath(n) : n.name)}${n.id === cur ? ' <small>(aktuell)</small>' : ''}</div>`).join('')
-          : '<div class="mv-none">Kein Notizbuch gefunden. Neue Notizbücher bitte in der PC-App anlegen.</div>';
+        // 1.9.0: neues Notizbuch anlegen und die Notiz dorthin verschieben
+        const nn = `<div class="mv-item mv-new" data-new="1">＋ Neues Notizbuch${f ? ` „${esc(inp.value.trim())}“` : ''} anlegen</div>`;
+        box.innerHTML = nn + (items.length ? items.map((n) => `<div class="mv-item${n.id === cur ? ' cur' : ''}" data-id="${esc(n.id)}">${n.stack || Ws.ofNb(n) ? `<small>${esc(nbPath(n).slice(0, nbPath(n).length - n.name.length))}</small>` : ''}${esc(n.wsHome ? nbPath(n) : n.name)}${n.id === cur ? ' <small>(aktuell)</small>' : ''}</div>`).join('')
+          : '<div class="mv-none">Kein Notizbuch gefunden.</div>');
       };
       draw();
       inp.addEventListener('input', draw);
@@ -6212,6 +6409,7 @@ const Editor = (() => {
       box.addEventListener('click', (e) => {
         const it = e.target.closest('.mv-item');
         if (!it) return;
+        if (it.dataset.new) { const name = inp.value.trim(); ov.remove(); NbNew.dialog(name, (nb) => move(id, nb.id)); return; }
         if (it.dataset.id === cur) { toast('Die Notiz liegt bereits in diesem Notizbuch.'); return; }
         ov.remove();
         move(id, it.dataset.id);
@@ -6262,7 +6460,96 @@ const Editor = (() => {
     if (err.auth) setTimeout(() => logout(true), 4000);
   }
 
-  return { open, openNew, openJob, close, moveDialog, move, _st: st, _serialize: () => serialize() };
+  // ------------------------------------------------------------ 1.9.0: Papierkorb – wiederherstellen, endgültig löschen
+  /** Wiederherstellen: trashed in note.json leeren (wie in der PC-App); ohne Verbindung über den Ausgang */
+  async function restore(id) {
+    const rec = S.notes.get(id), L = S.listing.get(id);
+    if (!rec) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    // ohne bekannte Dateiliste (z. B. nach Start ohne Verbindung) sucht der Auftrag den Notizordner beim Übertragen selbst
+    const job = { key: 'r-' + id, kind: 'restore', id, folderid: L ? L.folderid : null, title: rec.title || '', created: Date.now() };
+    toast('Wird wiederhergestellt …', 20000);
+    let r = null, err = null;
+    if (navigator.onLine === false) err = new ApiError(-1, 'Keine Internetverbindung.');
+    else { try { r = await Outbox.run(job); } catch (e) { console.error(e); err = e; } }
+    if (r) { toast(r.msg, 5000); await syncFresh(); if (S.current === id && S.notes.has(id)) openNote(id, { noHistory: true, keepScroll: true }); return; }
+    job.lastError = err.message; job.lastTry = Date.now();
+    const kept = await Outbox.put(job);
+    if (!kept) toast('Wiederherstellen fehlgeschlagen (' + err.message + ') und der Gerätespeicher ist nicht verfügbar. Bitte später erneut versuchen.', 10000);
+    else if (err.auth) toast('Die Anmeldung bei pCloud ist abgelaufen. Das Wiederherstellen ist auf diesem Gerät gespeichert und wird nach der nächsten Anmeldung übertragen.', 10000);
+    else toast('Gerade keine Verbindung zu pCloud. Das Wiederherstellen ist auf diesem Gerät gespeichert und wird automatisch übertragen.', 7000);
+    refreshTrashHint(id);
+    if (err.auth) setTimeout(() => logout(true), 4000);
+  }
+  /** Rückfrage vor dem endgültigen Löschen */
+  function purgeDialog(id) {
+    const rec = S.notes.get(id);
+    if (!rec) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    if (navigator.onLine === false) { toast('Endgültig löschen geht nur mit Verbindung zu pCloud.', 5000); return; }
+    dialog(`<h2>Endgültig löschen?</h2>
+      <p style="margin:0 0 8px;font-size:14px">„${esc(rec.title || 'Ohne Titel')}“ wird mit allen Anhängen endgültig gelöscht und lässt sich danach weder hier noch in der PC-App wiederherstellen.</p>
+      <p style="margin:0 0 8px;font-size:13px;color:#6b7280">Ältere Stände bleiben in der Sicherung der PC-App erhalten.</p>
+      <div class="row"><button class="btn light" data-close>Abbrechen</button><button class="btn danger-fill" id="purgeok">Endgültig löschen</button></div>`, (ov) => {
+      $('#purgeok', ov).addEventListener('click', () => { ov.remove(); purge(id); });
+    });
+  }
+  /** Endgültig löschen (nur mit Verbindung): alle Dateien der Notiz, note.json zuletzt (bis dahin bleibt die Notiz
+   *  sichtbar und ein Abbruch kann wiederholt werden), danach die Ordner von innen nach außen. */
+  async function purge(id) {
+    const rec = S.notes.get(id);
+    if (!rec) return;
+    if (!rec.trashed) { toast('Nur Notizen im Papierkorb können endgültig gelöscht werden.'); return; }
+    let L = S.listing.get(id);
+    try {
+      if (!L) L = await listingOf(id);
+      if (!L) throw new Error('Die Notiz ist in pCloud nicht mehr vorhanden.');
+      const r = await API.call('listfolder', { folderid: L.folderid, recursive: 1, timeformat: 'timestamp' });
+      const files = [], folders = [];
+      const walk = (m, depth) => {
+        for (const c of m.contents || []) {
+          if (c.isfolder) { walk(c, depth + 1); folders.push({ id: c.folderid, depth: depth + 1 }); }
+          else files.push(c);
+        }
+      };
+      walk(r.metadata, 0);
+      // Sicherheitsprüfung: nur ein Notizordner (Name = Kennung, enthält note.json mit trashed)
+      const nj = files.find((f) => f.name === 'note.json' && r.metadata.contents.includes(f));
+      if (r.metadata.name !== id || !nj) throw new Error('Unerwarteter Ordnerinhalt – nichts gelöscht.');
+      let meta = null;
+      try { const z = await getFiles([{ fileid: nj.fileid, name: 'note.json', size: nj.size }], () => 'note.json'); meta = JSON.parse(u8text(z['note.json'])); } catch (e) { if (e.auth || isNetError(e)) throw e; }
+      if (!meta || !meta.trashed) throw new Error('Die Notiz liegt in pCloud nicht (mehr) im Papierkorb – nichts gelöscht.');
+      const rest = files.filter((f) => f !== nj);
+      let done = 0;
+      const total = rest.length + 1;
+      const step = () => toast(`Wird endgültig gelöscht … ${done} von ${total}`, 30000);
+      step();
+      const q = [...rest];
+      const worker = async () => { while (q.length) { const f = q.shift(); await API.call('deletefile', { fileid: f.fileid }, { post: true }); done++; step(); } };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      await API.call('deletefile', { fileid: nj.fileid }, { post: true }); done++;
+      folders.sort((a, b) => b.depth - a.depth);
+      for (const f of folders) await API.call('deletefolder', { folderid: f.id }, { post: true }).catch((e) => console.warn('Ordner', e));
+      await API.call('deletefolder', { folderid: L.folderid }, { post: true }).catch((e) => console.warn('Notizordner', e));
+      const ob = Outbox.pendingRestore(id);
+      if (ob) await Outbox.del(ob.key);
+      S.notes.delete(id); S.listing.delete(id); if (S.sigs) S.sigs.delete(id);
+      if (Cache.enabled) await Cache.delNotes([id]);
+      await Docs.del(id).catch(() => {});
+      if (S.current === id) {
+        S.current = null;
+        $('#notehost').classList.add('hidden'); $('#noview').classList.remove('hidden');
+        if (isMobile()) showList();
+      }
+      renderSide(); runQuery(true);
+      toast('Endgültig gelöscht.', 4000);
+    } catch (e) {
+      console.error(e);
+      if (e.auth) { logout(true); return; }
+      toast('Endgültig löschen fehlgeschlagen: ' + e.message + (isNetError(e) ? ' Bitte mit Verbindung erneut versuchen.' : ''), 9000);
+      syncFresh();
+    }
+  }
+
+  return { open, openNew, openJob, close, moveDialog, move, restore, purgeDialog, purge, _st: st, _serialize: () => serialize() };
 })();
 
 // ---------------------------------------------------------------- 1.8.0: Speichern ohne Netz („Ausgang“)
@@ -6321,6 +6608,7 @@ const Outbox = (() => {
   }
   const pendingEdit = (id) => list().find((j) => j.kind === 'edit' && j.id === id) || null;
   const pendingMove = (id) => list().find((j) => j.kind === 'move' && j.id === id) || null; // 1.8.2
+  const pendingRestore = (id) => list().find((j) => j.kind === 'restore' && j.id === id) || null; // 1.9.0
   const isNetErr = (e) => navigator.onLine === false || e.code === -1 || e.code === -4 || /fetch|network|load failed/i.test(e.message || '');
   const device = () => (/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : 'Browser');
 
@@ -6368,6 +6656,24 @@ const Outbox = (() => {
         await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
       }
       return { id: job.id, msg: 'Verschoben nach „' + (nbShort(nb) || 'Notizbuch') + '“' };
+    }
+    if (job.kind === 'restore') {
+      // 1.9.0: aus dem Papierkorb holen – note.json frisch lesen, nur „trashed“ leeren (Änderungsdatum bleibt, wie in der PC-App);
+      // gibt es das Notizbuch nicht mehr, kommt die Notiz ins Standard-Notizbuch
+      let files = null;
+      const gone = () => ({ id: job.id, msg: 'Die Notiz „' + (job.title || 'Ohne Titel') + '“ wurde inzwischen endgültig gelöscht – nichts wiederhergestellt.' });
+      if (!job.folderid) { const L = await listingOf(job.id); if (!L) return gone(); job.folderid = L.folderid; }
+      try { files = await filesOf(job.folderid); } catch (e) { if (e.code === 2005) return gone(); throw e; }
+      if (!files['note.json']) return gone();
+      const meta = await readNoteJson(files['note.json'].fileid);
+      if (!meta) throw new Error('note.json konnte nicht gelesen werden.');
+      let nb = S.notebooks.find((b) => b.id === meta.notebookId), changed = !!meta.trashed;
+      if (!nb && S.settings && S.settings.defaultNotebookId) { meta.notebookId = S.settings.defaultNotebookId; nb = S.notebooks.find((b) => b.id === meta.notebookId); changed = true; }
+      if (changed) {
+        meta.trashed = null;
+        await Scanner.upload(job.folderid, 'note.json', new Blob([JSON.stringify(meta, null, 1)], { type: 'application/json' }));
+      }
+      return { id: job.id, msg: 'Wiederhergestellt in „' + (nbShort(nb) || 'Notizbuch') + '“' };
     }
     // bestehende Notiz: hat sie sich seit Beginn der Bearbeitung anderswo geändert?
     let files = null, gone = false;
@@ -6424,7 +6730,7 @@ const Outbox = (() => {
     } finally { busy = false; render(); }
     if (err && err.auth) { toast('Die Anmeldung bei pCloud ist abgelaufen. Wartende Änderungen bleiben auf diesem Gerät und werden nach der Anmeldung übertragen.', 9000); logout(true); return; }
     if (done.length) {
-      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben' && !d.msg.startsWith('Verschoben nach'));
+      const special = done.find((d) => d.msg !== 'Gespeichert' && d.msg !== 'In den Papierkorb verschoben' && !d.msg.startsWith('Verschoben nach') && !d.msg.startsWith('Wiederhergestellt in'));
       toast(special ? special.msg : done.length === 1 ? 'Wartende Änderung wurde bei pCloud gespeichert.' : `${done.length} wartende Änderungen wurden bei pCloud gespeichert.`, special ? 10000 : 4000);
       await syncFresh();
       if (done.length === 1 && S.notes.has(done[0].id) && (!isMobile() || document.body.classList.contains('show-note'))) openNote(done[0].id, { noHistory: true, keepScroll: true });
@@ -6437,7 +6743,7 @@ const Outbox = (() => {
   }
 
   // ------------------------------------------------------------ Anzeige
-  const kindText = (j) => (j.kind === 'move' ? 'Verschieben nach „' + (nbShort(S.notebooks.find((b) => b.id === j.notebookId)) || 'Notizbuch') + '“' : j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
+  const kindText = (j) => (j.kind === 'restore' ? 'Aus dem Papierkorb wiederherstellen' : j.kind === 'move' ? 'Verschieben nach „' + (nbShort(S.notebooks.find((b) => b.id === j.notebookId)) || 'Notizbuch') + '“' : j.kind === 'edit' ? (j.trash ? 'In den Papierkorb' : 'Änderung') : j.files && j.files.length ? `Neue Notiz mit ${j.files.length} Datei${j.files.length === 1 ? '' : 'en'}` : 'Neue Notiz');
   function render() {
     const el = $('#outbox');
     if (!el) return;
@@ -6488,9 +6794,88 @@ const Outbox = (() => {
     if (el) el.addEventListener('click', showDialog);
     addEventListener('online', () => { render(); flush(); });
     addEventListener('offline', render);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flush(); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && navigator.onLine !== false) flush(); });
   }
-  return { load, put, del, run, flush, list, count, pendingEdit, pendingMove, bind, render, showDialog, get loaded() { return loaded; } };
+  return { load, put, del, run, flush, list, count, pendingEdit, pendingMove, pendingRestore, bind, render, showDialog, get loaded() { return loaded; } };
+})();
+
+// ---------------------------------------------------------------- 1.9.0: neues Notizbuch (auch am iPhone)
+// Schreibt notebooks.json in der Ablage neu: vorher frisch aus pCloud gelesen, das neue Notizbuch angehängt
+// (Format wie die PC-App: { id, name, stack, created }, JSON mit Einrückung 1). Die PC-App übernimmt die Datei,
+// sobald pCloud sie auf den PC abgeglichen hat (Beobachter der Ablage). Nur mit Verbindung.
+const NbNew = (() => {
+  async function create(name, stack) {
+    name = String(name || '').trim(); stack = String(stack || '').trim();
+    if (!name) throw new Error('Bitte einen Namen eingeben.');
+    if (navigator.onLine === false) throw new ApiError(-1, 'Neue Notizbücher lassen sich nur mit Verbindung zu pCloud anlegen.');
+    const root = await API.call('listfolder', { path: S.root, timeformat: 'timestamp' });
+    const f = (root.metadata.contents || []).find((x) => !x.isfolder && x.name === 'notebooks.json');
+    if (!f) throw new Error('In der Ablage fehlt notebooks.json – nichts geändert.');
+    const z = await getFiles([f], () => 'notebooks.json');
+    let arr = null;
+    try { arr = JSON.parse(u8text(z['notebooks.json'] || new Uint8Array())); } catch {}
+    if (!Array.isArray(arr) || !arr.length) throw new Error('notebooks.json konnte nicht gelesen werden – nichts geändert.');
+    const dup = arr.find((b) => !b.wsHome && fold(b.name) === fold(name) && fold(b.stack || '') === fold(stack));
+    if (dup) { S.notebooks = arr; renderSide(); return { nb: dup, existed: true }; }
+    const nb = { id: Scanner.newId(), name, stack, created: Date.now() };
+    arr.push(nb);
+    await Scanner.upload(root.metadata.folderid, 'notebooks.json', new Blob([JSON.stringify(arr, null, 1)], { type: 'application/json' }));
+    S.notebooks = arr;
+    if (Cache.enabled) { const meta = await Cache.getKv('meta'); if (meta && Array.isArray(meta.notebooks)) { meta.notebooks = arr; meta.sig = ''; await Cache.setKv('meta', meta); } }
+    renderSide();
+    return { nb, existed: false };
+  }
+  /** Fenster „Neues Notizbuch“: Name, Stapel (Suchfeld mit ✕, Liste; neuer Stapel möglich); onDone(nb) nach dem Anlegen */
+  function showDialog(prefill, onDone) {
+    if (navigator.onLine === false) { toast('Neue Notizbücher lassen sich nur mit Verbindung zu pCloud anlegen.', 5000); return; }
+    const stacks = [...new Set((S.notebooks || []).filter((b) => b.stack && !b.wsHome).map((b) => b.stack))].sort((a, b) => a.localeCompare(b, 'de', { numeric: true, sensitivity: 'base' }));
+    let chosen = '';
+    const ovr = dialog(`<h2>Neues Notizbuch</h2>
+      <label for="nnname">Name</label>
+      <input type="text" id="nnname" class="nn-name" autocomplete="off" spellcheck="false" value="${esc(prefill || '')}">
+      <label for="nnstq">Stapel: <b id="nnstcur">kein Stapel</b></label>
+      <div class="nn-wrap"><input type="search" id="nnstq" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Stapel suchen …"><button type="button" class="nn-clear hidden" id="nnstclr" title="Suche löschen" aria-label="Suche löschen">✕</button></div>
+      <div class="mv-list nn-list" id="nnstlist"></div>
+      <div class="nn-err" id="nnerr"></div>
+      <div class="row"><button class="btn light" data-close>Abbrechen</button><button class="btn" id="nnok">Anlegen</button></div>`, (ov) => {
+      const q = (s) => $(s, ov);
+      const draw = () => {
+        const t = q('#nnstq').value.trim(), f = fold(t);
+        q('#nnstclr').classList.toggle('hidden', !t);
+        const hits = f ? stacks.filter((s) => fold(s).includes(f)) : stacks;
+        let h = `<div class="mv-item${chosen === '' ? ' cur' : ''}" data-stack="">kein Stapel${chosen === '' ? ' <small>(gewählt)</small>' : ''}</div>`;
+        if (t && !stacks.some((s) => fold(s) === f)) h += `<div class="mv-item mv-new" data-stack="${esc(t)}" data-newstack="1">＋ Neuer Stapel „${esc(t)}“</div>`;
+        h += hits.map((s) => `<div class="mv-item${s === chosen ? ' cur' : ''}" data-stack="${esc(s)}">📚 ${esc(s)}${s === chosen ? ' <small>(gewählt)</small>' : ''}</div>`).join('');
+        q('#nnstlist').innerHTML = h;
+        q('#nnstcur').textContent = chosen || 'kein Stapel';
+      };
+      draw();
+      q('#nnstq').addEventListener('input', draw);
+      q('#nnstclr').addEventListener('pointerdown', (e) => e.preventDefault());
+      q('#nnstclr').addEventListener('click', () => { q('#nnstq').value = ''; draw(); q('#nnstq').focus(); });
+      q('#nnstlist').addEventListener('click', (e) => { const it = e.target.closest('.mv-item'); if (!it) return; chosen = it.dataset.stack || ''; if (it.dataset.newstack) q('#nnstq').value = ''; draw(); });
+      q('#nnname').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); q('#nnok').click(); } });
+      if (!isMobile()) setTimeout(() => q('#nnname').focus(), 50);
+      q('#nnok').addEventListener('click', async () => {
+        const name = q('#nnname').value.trim();
+        if (!name) { q('#nnerr').textContent = 'Bitte einen Namen eingeben.'; q('#nnname').focus(); return; }
+        const ok = q('#nnok'); ok.disabled = true; ok.textContent = 'Wird angelegt …'; q('#nnerr').textContent = '';
+        try {
+          const r = await create(name, chosen);
+          ov.remove();
+          toast(r.existed ? `Das Notizbuch „${r.nb.name}“ gibt es schon – es wird verwendet.` : `Notizbuch „${r.nb.name}“ angelegt.`, 5000);
+          if (onDone) onDone(r.nb);
+        } catch (e) {
+          console.error(e);
+          if (e.auth) { ov.remove(); logout(true); return; }
+          q('#nnerr').textContent = 'Nicht angelegt: ' + e.message;
+          ok.disabled = false; ok.textContent = 'Anlegen';
+        }
+      });
+    });
+    ovr.classList.add('ov-top'); // auch über dem Bearbeiten-Fenster und dem Scanner
+  }
+  return { create, dialog: showDialog };
 })();
 
 </script>
