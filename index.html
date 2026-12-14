@@ -378,6 +378,12 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .tg-item small{display:block;color:var(--m);font-size:12px}
 .tg-box{flex:none;width:24px;height:24px;border:1.5px solid #b8c0c7;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
 .tg-item.on .tg-box{background:var(--accent);border-color:var(--accent)}
+
+/* 1.9.3: Lese-Link aus Notizen Web */
+.share-line{margin:0 0 10px}
+.sh-url{width:100%;font-size:14px!important;padding:8px 10px;border:1px solid #cfd4d9;border-radius:8px;background:#f8f9fa}
+.sh-row{flex-wrap:wrap}
+.sh-wait{color:var(--m);font-size:14px}
 </style>
 </head>
 <body>
@@ -2461,7 +2467,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.2';
+const VERSION = '1.9.3';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -4268,6 +4274,7 @@ async function openNote(id, opt = {}) {
     <div class="meta-line"><span>Geändert ${fmtDateTime(rec.updated)}</span><span>Erstellt ${fmtDateTime(rec.created)}</span>${rec.author ? `<span>Autor: ${esc(rec.author)}</span>` : ''}${mail}${src}</div>
     ${nbLine(id, rec, nb)}
     ${tagLine(id, rec, tags)}
+    ${!Reader.code && API.auth && !rec.trashed ? '<div class="share-line"><button class="nb-move" type="button" id="sharebtn" title="Lese-Link für andere anlegen oder anzeigen (nur lesen, ohne Anmeldung)">👁 Lese-Link für andere</button></div>' : ''}
     ${rec.trashed ? trashHint(id, rec) : ''}
     <div class="body-host"><div class="loading">Inhalt wird aus pCloud geladen …</div></div></div>`;
   $('#noview').classList.add('hidden');
@@ -4275,6 +4282,7 @@ async function openNote(id, opt = {}) {
   $('#movebtn')?.addEventListener('click', () => Editor.moveDialog(id)); // 1.8.2
   bindTrashActs(id); // 1.9.0
   $('#tagbtn')?.addEventListener('click', () => Editor.tagDialog(id)); // 1.9.2
+  $('#sharebtn')?.addEventListener('click', () => ShareWeb.dialog(id)); // 1.9.3
   $('#crumb').classList.toggle('has-nbline', !!$('#notehost .nb-line')); // 1.8.3: am iPhone steht der volle Pfad in der Notizbuch-Zeile
   scroller.scrollTop = keepTop;
   try {
@@ -7079,6 +7087,152 @@ const NbNew = (() => {
   return { create, dialog: showDialog };
 })();
 
+
+// ---------------------------------------------------------------- 1.9.3: Lesefreigaben aus Notizen Web (wie die PC-App, share.js)
+// Ablage: Freigaben/<Kennung>/freigabe.json { format: 1, type: 'note', id, title, created, updated },
+//         Freigaben/<Kennung>/notes/<ID>/ = Kopie der Notiz ohne original.html,
+//         Freigaben/freigaben.json = Liste [{ token, type, id, title, created, code, linkid }] (Einrückung 1).
+// Der Ordner Freigaben/<Kennung> wird über einen öffentlichen pCloud-Ordnerlink (getfolderpublink, über den eigenen
+// Server) freigegeben; Lesen unter …/notizen/#lesen=<code> ohne Anmeldung. Die PC-App übernimmt die Freigabe aus
+// freigaben.json (beim Start bzw. beim Öffnen des Fensters „Lesefreigaben“) und hält die Kopie danach aktuell.
+const ShareWeb = (() => {
+  const READ_BASE = 'https://hk-notizen.github.io/notizen/#lesen=';
+  const urlOf = (s) => READ_BASE + encodeURIComponent(s.code);
+  const call = (m, p) => API.call(m, p, { post: true });
+  const token = () => { const b = new Uint8Array(9); crypto.getRandomValues(b); return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+  async function readJson(f) { const z = await getFiles([f], () => 'x.json'); return JSON.parse(u8text(z['x.json'] || new Uint8Array())); }
+  /** Ordner „Freigaben“ (anlegen, falls er fehlt) und Liste der Freigaben – frisch aus pCloud */
+  async function index() {
+    const root = await API.call('listfolder', { path: S.root, timeformat: 'timestamp' });
+    let fr = (root.metadata.contents || []).find((x) => x.isfolder && x.name === 'Freigaben');
+    const frId = fr ? fr.folderid : (await call('createfolderifnotexists', { folderid: root.metadata.folderid, name: 'Freigaben' })).metadata.folderid;
+    const lf = await API.call('listfolder', { folderid: frId, timeformat: 'timestamp' });
+    const items = lf.metadata.contents || [];
+    const f = items.find((x) => !x.isfolder && x.name === 'freigaben.json');
+    let list = [];
+    if (f) { try { list = await readJson(f); } catch { list = null; } if (!Array.isArray(list)) throw new Error('freigaben.json konnte nicht gelesen werden – nichts geändert.'); }
+    return { frId, list, folders: items.filter((x) => x.isfolder) };
+  }
+  async function saveIndex(frId, list) {
+    await Scanner.upload(frId, 'freigaben.json', new Blob([JSON.stringify(list, null, 1)], { type: 'application/json' }));
+  }
+  async function find(id) { const ix = await index(); return ix.list.find((s) => s.type === 'note' && s.id === id && s.code) || null; }
+  /** Notizordner rekursiv kopieren (ohne original.html oben), Dateien parallel */
+  async function copyTree(meta, toId, top, progress) {
+    const files = [], dirs = [];
+    for (const c of meta.contents || []) { if (c.isfolder) dirs.push(c); else if (!(top && c.name === 'original.html')) files.push(c); }
+    const q = [...files];
+    const worker = async () => { while (q.length) { const f = q.shift(); await call('copyfile', { fileid: f.fileid, tofolderid: toId }); progress(); } };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    for (const d of dirs) { const nid = (await call('createfolderifnotexists', { folderid: toId, name: d.name })).metadata.folderid; await copyTree(d, nid, false, progress); }
+  }
+  async function create(id, progress = () => {}) {
+    const rec = S.notes.get(id);
+    if (!rec) throw new Error('Notiz nicht gefunden.');
+    if (rec.trashed) throw new Error('Notizen im Papierkorb können nicht freigegeben werden.');
+    const ix = await index();
+    const have = ix.list.find((s) => s.type === 'note' && s.id === id && s.code);
+    if (have) return { share: have, existed: true };
+    const L = S.listing.get(id) || (await listingOf(id));
+    if (!L) throw new Error('Die Notiz ist in pCloud nicht mehr vorhanden.');
+    const src = await API.call('listfolder', { folderid: L.folderid, recursive: 1, timeformat: 'timestamp' });
+    let total = 0; (function cnt(m) { for (const c of m.contents || []) c.isfolder ? cnt(c) : total++; })(src.metadata);
+    let done = 0;
+    const tok = token();
+    progress('Lese-Link wird angelegt …');
+    const tf = (await call('createfolderifnotexists', { folderid: ix.frId, name: tok })).metadata.folderid;
+    try {
+      const nf = (await call('createfolderifnotexists', { folderid: tf, name: 'notes' })).metadata.folderid;
+      const df = (await call('createfolderifnotexists', { folderid: nf, name: id })).metadata.folderid;
+      await copyTree(src.metadata, df, true, () => { done++; progress(`Notiz wird kopiert … ${done} von ${total}`); });
+      const now = Date.now(), title = rec.title || 'Ohne Titel';
+      await Scanner.upload(tf, 'freigabe.json', new Blob([JSON.stringify({ format: 1, type: 'note', id, title, created: now, updated: now }, null, 1)], { type: 'application/json' }));
+      progress('Link wird bei pCloud angelegt …');
+      const pl = await call('getfolderpublink', { folderid: tf });
+      if (!pl || !pl.code) throw new Error('pCloud hat keinen Link geliefert.');
+      const s = { token: tok, type: 'note', id, title, created: now, code: pl.code, linkid: pl.linkid };
+      const ix2 = await index(); // frisch lesen: Freigaben der PC-App bleiben erhalten
+      ix2.list.push(s);
+      await saveIndex(ix2.frId, ix2.list);
+      return { share: s, existed: false };
+    } catch (e) {
+      // halb angelegten Ordner wieder entfernen (ohne Link ist er nicht öffentlich)
+      removeFolder(tf).catch(() => {});
+      throw e;
+    }
+  }
+  async function removeFolder(folderid) {
+    const r = await API.call('listfolder', { folderid, recursive: 1 });
+    const files = [], dirs = [];
+    (function walk(m, d) { for (const c of m.contents || []) { if (c.isfolder) { walk(c, d + 1); dirs.push({ id: c.folderid, d: d + 1 }); } else files.push(c); } })(r.metadata, 0);
+    const q = [...files];
+    const worker = async () => { while (q.length) { const f = q.shift(); await call('deletefile', { fileid: f.fileid }); } };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    dirs.sort((a, b) => b.d - a.d);
+    for (const d of dirs) await call('deletefolder', { folderid: d.id }).catch(() => {});
+    await call('deletefolder', { folderid }).catch(() => {});
+  }
+  /** Freigabe beenden: Link löschen, Kopie löschen, aus freigaben.json entfernen */
+  async function revoke(s) {
+    if (s.linkid) {
+      try { await call('deletepublink', { linkid: s.linkid }); }
+      catch (e) { if (e.auth) throw e; if (!(e.code >= 2000 && e.code < 3000) && !(e.code >= 7000 && e.code < 8000)) throw e; }
+    }
+    const ix = await index();
+    const fo = ix.folders.find((x) => x.name === s.token);
+    if (fo) await removeFolder(fo.folderid);
+    await saveIndex(ix.frId, ix.list.filter((x) => x.token !== s.token));
+  }
+  /** Fenster „Lese-Link für andere“ */
+  function dialog(id) {
+    const rec = S.notes.get(id);
+    if (!rec) { toast('Diese Notiz ist nicht (mehr) vorhanden.'); return; }
+    if (navigator.onLine === false) { toast('Lese-Links lassen sich nur mit Verbindung zu pCloud anlegen oder anzeigen.', 5000); return; }
+    const ovr = dialog_(`<h2>Lese-Link für andere</h2>
+      <p style="margin:0 0 8px;font-size:14px">„${esc(rec.title || 'Ohne Titel')}“</p>
+      <div id="shbody"><p class="sh-wait">Wird geprüft …</p></div>
+      <div class="nn-err" id="sherr"></div>`, () => {});
+    const box = $('#shbody', ovr), err = $('#sherr', ovr);
+    const fail = (e) => { console.error(e); if (e.auth) { ovr.remove(); logout(true); return; } err.textContent = 'Nicht möglich: ' + e.message + (isNetError(e) ? ' Bitte mit Verbindung erneut versuchen.' : ''); };
+    const showShare = (s, fresh) => {
+      const url = urlOf(s);
+      box.innerHTML = `<p style="margin:0 0 8px;font-size:14px">${fresh ? '<b>Lese-Link angelegt.</b> ' : ''}Wer diesen Link hat, kann die Notiz ohne Anmeldung <b>lesen</b>, aber nicht ändern.</p>
+        <input type="text" id="shurl" class="sh-url" readonly value="${esc(url)}">
+        <div class="row sh-row">${navigator.share ? '<button class="btn" id="shshare">Teilen …</button>' : ''}<button class="btn${navigator.share ? ' light' : ''}" id="shcopy">Link kopieren</button></div>
+        <div class="row sh-row"><button class="btn light danger" id="shend">Freigabe beenden</button><button class="btn light" data-close>Schließen</button></div>`;
+      $('#shcopy', ovr).onclick = async () => {
+        const inp = $('#shurl', ovr);
+        try { await navigator.clipboard.writeText(url); toast('Link kopiert – zum Einfügen z. B. in WhatsApp gedrückt halten → „Einsetzen“.', 6000); }
+        catch { inp.focus(); inp.select(); try { inp.setSelectionRange(0, url.length); } catch {} toast('Link markiert – jetzt über „Kopieren“ kopieren.', 6000); }
+      };
+      const sh = $('#shshare', ovr);
+      if (sh) sh.onclick = () => { navigator.share({ title: rec.title || 'Notiz', text: (rec.title || 'Notiz') + ' (nur lesen)', url }).catch(() => {}); };
+      $('#shend', ovr).onclick = () => {
+        box.innerHTML = `<p style="margin:0 0 8px;font-size:14px">Freigabe wirklich beenden? Der Link funktioniert danach nicht mehr.</p>
+          <div class="row"><button class="btn light" id="shno">Abbrechen</button><button class="btn danger-fill" id="shyes">Freigabe beenden</button></div>`;
+        $('#shno', ovr).onclick = () => showShare(s, false);
+        $('#shyes', ovr).onclick = async () => {
+          box.innerHTML = '<p class="sh-wait">Freigabe wird beendet …</p>'; err.textContent = '';
+          try { await revoke(s); ovr.remove(); toast('Freigabe beendet – der Link funktioniert nicht mehr.', 5000); }
+          catch (e) { fail(e); showShare(s, false); }
+        };
+      };
+    };
+    const showNew = () => {
+      box.innerHTML = `<p style="margin:0 0 8px;font-size:14px">Für diese Notiz gibt es noch keinen Lese-Link. Wer den Link bekommt, kann die Notiz ohne Anmeldung lesen, aber nicht ändern. Spätere Änderungen an der Notiz sehen die Empfänger, sobald die PC-App sie übernommen hat.</p>
+        <div class="row"><button class="btn light" data-close>Abbrechen</button><button class="btn" id="shnew">Lese-Link anlegen</button></div>`;
+      $('#shnew', ovr).onclick = async () => {
+        err.textContent = '';
+        box.innerHTML = '<p class="sh-wait" id="shprog">Lese-Link wird angelegt …</p>';
+        try { const r = await create(id, (t) => { const p = $('#shprog', ovr); if (p) p.textContent = t; }); showShare(r.share, !r.existed); }
+        catch (e) { fail(e); showNew(); }
+      };
+    };
+    find(id).then((s) => (s ? showShare(s, false) : showNew()), (e) => { fail(e); box.innerHTML = '<div class="row"><button class="btn light" data-close>Schließen</button></div>'; });
+  }
+  const dialog_ = (h, f) => window.dialog(h, f);
+  return { create, revoke, find, index, dialog, urlOf };
+})();
 </script>
 </body>
 </html>

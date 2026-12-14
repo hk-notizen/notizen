@@ -1,6 +1,8 @@
 #!/bin/bash
 # Einrichtung des Notizen-Vermittlers auf IONOS VPS (Ubuntu 24.04)
-# Version 1.0.2 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+# Version 1.0.3 – kann gefahrlos erneut ausgefuehrt werden (aktualisiert dann nur).
+#
+# 1.0.3: Vermittler 1.0.3 (zusaetzlich getfolderpublink und deletepublink: Lesefreigaben aus Notizen Web).
 #
 # 1.0.2: Vermittler 1.0.2 (haengende pCloud-Downloads nach 20 s abbrechen und wiederholen).
 #
@@ -26,7 +28,7 @@ ok()   { printf '  [OK]   %s\n' "$*"; }
 warn() { printf '  [!!]   %s\n' "$*"; }
 schritt() { printf '\n=== %s ===\n' "$*"; }
 
-schritt "Notizen-Vermittler einrichten (1.0.2), $(date '+%d.%m.%Y %H:%M')"
+schritt "Notizen-Vermittler einrichten (1.0.3), $(date '+%d.%m.%Y %H:%M')"
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausfuehren."; exit 1; }
 . /etc/os-release
 if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then
@@ -86,7 +88,7 @@ schritt "4. Vermittler-Programm"
 mkdir -p "$ZIEL"
 cat > "$ZIEL/vermittler.py" <<'PYEOF'
 #!/usr/bin/env python3
-# notizen-vermittler 1.0.2 – reicht pCloud-Aufrufe von Notizen Web durch.
+# notizen-vermittler 1.0.3 – reicht pCloud-Aufrufe von Notizen Web durch.
 #
 # Warum: pCloud bindet Download-Links an die IP-Adresse dessen, der sie anfordert.
 # Dieser Dienst laeuft auf einem Server mit fester Adresse und holt Link und Datei
@@ -127,7 +129,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 ORIGIN = os.environ.get("NZ_ORIGIN", "https://hk-notizen.github.io")
 API = os.environ.get("NZ_API", "https://eapi.pcloud.com")
 DL_SCHEME = os.environ.get("NZ_DL_SCHEME", "https")      # nur fuer lokale Tests aenderbar
@@ -148,6 +150,8 @@ ERLAUBT = {
     "userinfo", "listfolder", "stat", "checksumfile",
     "createfolderifnotexists", "deletefile", "deletefolder",
     "renamefile", "renamefolder", "copyfile", "logout",
+    # 1.0.3: Lesefreigaben (oeffentlicher Ordnerlink nur fuer den Ordner Freigaben/<Kennung>)
+    "getfolderpublink", "deletepublink",
 }
 
 START = time.time()
