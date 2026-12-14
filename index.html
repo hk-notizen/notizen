@@ -360,6 +360,13 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 .btn.danger-fill{background:#c2382b;border-color:#c2382b;color:#fff}
 .dialog input[type=search]{width:100%;padding:8px 10px;border:1px solid #cfd4d9;border-radius:8px}
 .overlay.ov-top{z-index:120}
+
+/* 1.9.1: Schlagwörter einklappbar, Suche */
+.side-item.sec-head{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--side-m);font-weight:600}
+.side-item.sec-head .lbl{font-size:11px}
+.side-item.tag-leaf .ic{width:40px;margin:0 -6px 0 -10px}
+@media (pointer:coarse){.side-item.tag-leaf .ic{width:48px;margin:0 -6px 0 -12px}}
+.tag-path{display:block;font-size:11.5px;color:var(--side-m);line-height:1.25}
 </style>
 </head>
 <body>
@@ -2443,7 +2450,7 @@ body.reader #crumb{color:#1f8a5b;font-weight:600}
 <script>'use strict';
 /* Notizen Web – Lesen und Suchen in der Notizen-Ablage über die pCloud-Programmierschnittstelle.
    Läuft komplett im Browser; die Notizen bleiben in pCloud. */
-const VERSION = '1.9.0';
+const VERSION = '1.9.1';
 
 // ---------------------------------------------------------------- Hilfsfunktionen
 const $ = (s, r = document) => r.querySelector(s);
@@ -3381,6 +3388,7 @@ const S = {
   result: null, shown: 0, current: null,
   lastSync: null, syncing: false, root: store.get('root', '/Notizen-Ablage'),
   openStacks: new Set(store.get('openStacks', [])),
+  tagFilter: '', // 1.9.1: Suchtext „Schlagwort suchen …“
   nbFilter: '',
 };
 
@@ -4106,12 +4114,38 @@ function renderSide() {
   }
   if (f && !nbs.length) h += '<div class="side-item" style="cursor:default;opacity:.7"><span class="lbl">Kein Notizbuch gefunden</span></div>';
   h += '</div>';
-  // Schlagwörter
+  // Schlagwörter – 1.9.1: Abschnitt einklappbar (anfangs zu, Zustand gemerkt), Suchfeld mit „✕“ (immer sichtbar),
+  // Unter-Schlagwörter einklappbar (anfangs zu); Zahl = Notizen mit dem Schlagwort oder einem Unter-Schlagwort
   if (S.tags.length) {
-    h += '<div class="side-sec"><h3>Schlagwörter</h3>';
-    const kids = (pid) => S.tags.filter((t) => (t.parentId || null) === pid).sort((a, b) => a.name.localeCompare(b.name, 'de', { sensitivity: 'base' }));
-    const rec = (pid, depth) => { for (const t of kids(pid)) { h += `<div class="side-item${act('tag', t.id)}" data-view="tag" data-id="${esc(t.id)}" style="padding-left:${8 + depth * 16}px"><span class="ic">#</span><span class="lbl">${esc(t.name)}</span></div>`; if (depth < 8) rec(t.id, depth + 1); } };
-    rec(null, 0);
+    const byId = new Map(S.tags.map((t) => [t.id, t]));
+    const kidsOf = new Map();
+    for (const t of S.tags) { const p = t.parentId && byId.has(t.parentId) ? t.parentId : null; if (!kidsOf.has(p)) kidsOf.set(p, []); kidsOf.get(p).push(t); }
+    for (const l of kidsOf.values()) l.sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true, sensitivity: 'base' }));
+    const direct = new Map();
+    for (const n of live) for (const t of n.tagIds || []) direct.set(t, (direct.get(t) || 0) + 1);
+    const sub = new Map();
+    const total = (id, d = 0) => { if (sub.has(id)) return sub.get(id); let s = direct.get(id) || 0; if (d < 12) for (const k of kidsOf.get(id) || []) s += total(k.id, d + 1); sub.set(id, s); return s; };
+    const tf = fold(S.tagFilter.trim());
+    const secOpen = S.openStacks.has('tags:sec') || !!tf;
+    h += `<div class="side-sec"><div class="side-item stack sec-head${secOpen ? ' open' : ''}" data-toggle="tags:sec" title="Schlagwörter auf- oder zuklappen"><span class="tw">▶</span><span class="lbl">Schlagwörter</span><span class="cnt">${S.tags.length}</span></div>`;
+    h += `<div class="nbf-wrap"><input class="nb-filter" id="tagfilter" type="search" placeholder="Schlagwort suchen …" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.tagFilter)}">${S.tagFilter ? '<button type="button" class="nbf-clear" id="tagclear" title="Suche löschen" aria-label="Suche löschen">✕</button>' : ''}</div>`;
+    if (tf) {
+      const path = (t) => { const p = []; let x = t.parentId && byId.get(t.parentId), d = 0; while (x && d++ < 12) { p.unshift(x.name); x = x.parentId && byId.get(x.parentId); } return p.join(' › '); };
+      const hits = S.tags.filter((t) => fold(t.name).includes(tf)).sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true, sensitivity: 'base' }));
+      for (const t of hits) { const p = path(t); h += `<div class="side-item tag-hit${act('tag', t.id)}" data-view="tag" data-id="${esc(t.id)}"><span class="ic">#</span><span class="lbl">${esc(t.name)}${p ? `<small class="tag-path">${esc(p)}</small>` : ''}</span><span class="cnt">${total(t.id)}</span></div>`; }
+      if (!hits.length) h += '<div class="side-item" style="cursor:default;opacity:.7"><span class="lbl">Kein Schlagwort gefunden</span></div>';
+    } else if (secOpen) {
+      const rec = (pid, depth) => {
+        for (const t of kidsOf.get(pid) || []) {
+          const kids = kidsOf.get(t.id) || [], key = 'tag:' + t.id, open = S.openStacks.has(key);
+          const pad = `style="padding-left:${8 + depth * 18}px"`;
+          if (kids.length) h += `<div class="side-item stack tag-node${open ? ' open' : ''}${act('tag', t.id)}" data-view="tag" data-id="${esc(t.id)}" ${pad}><span class="tw" data-toggle="${esc(key)}">▶</span><span class="lbl">${esc(t.name)}</span><span class="cnt">${total(t.id)}</span></div>`;
+          else h += `<div class="side-item tag-leaf${act('tag', t.id)}" data-view="tag" data-id="${esc(t.id)}" ${pad}><span class="ic">#</span><span class="lbl">${esc(t.name)}</span><span class="cnt">${total(t.id)}</span></div>`;
+          if (kids.length && open && depth < 12) rec(t.id, depth + 1);
+        }
+      };
+      rec(null, 0);
+    }
     h += '</div>';
   }
   const ss = S.searches.filter((x) => x && (x.query || x.q));
@@ -4121,10 +4155,10 @@ function renderSide() {
     h += '</div>';
   }
   h += '<div class="side-sec">' + item('trash', undefined, '🗑', 'Papierkorb', trashCnt) + '</div>';
-  const filterHadFocus = document.activeElement?.id === 'nbfilter';
-  const pos = filterHadFocus ? document.activeElement.selectionStart : null;
+  const focusId = ['nbfilter', 'tagfilter'].includes(document.activeElement?.id) ? document.activeElement.id : null; // 1.9.1: auch Schlagwort-Suche
+  const pos = focusId ? document.activeElement.selectionStart : null;
   host.innerHTML = h;
-  if (filterHadFocus) { const i = $('#nbfilter'); i.focus(); try { i.setSelectionRange(pos, pos); } catch {} }
+  if (focusId) { const i = $('#' + focusId); if (i) { i.focus(); try { i.setSelectionRange(pos, pos); } catch {} } }
   setStatus();
 }
 function setView(v) {
@@ -4806,7 +4840,15 @@ function bind() {
       setView(v);
     }
   });
-  $('#sidebody').addEventListener('input', (e) => { if (e.target.id === 'nbfilter') { S.nbFilter = e.target.value; renderSide(); } });
+  $('#sidebody').addEventListener('input', (e) => { if (e.target.id === 'nbfilter') { S.nbFilter = e.target.value; renderSide(); } if (e.target.id === 'tagfilter') { S.tagFilter = e.target.value; renderSide(); } });
+  // 1.9.1: „✕“ leert die Schlagwort-Suche (wie bei der Notizbuch-Suche; Cursor bleibt im Feld)
+  $('#sidebody').addEventListener('pointerdown', (e) => { if (e.target.closest('#tagclear')) e.preventDefault(); });
+  $('#sidebody').addEventListener('click', (e) => {
+    if (!e.target.closest('#tagclear')) return;
+    e.preventDefault(); e.stopPropagation();
+    S.tagFilter = ''; renderSide();
+    const i = $('#tagfilter'); if (i) { i.focus(); try { i.setSelectionRange(0, 0); } catch {} }
+  }, true);
   // 1.9.0: „＋ Neues Notizbuch“ in der Seitenleiste
   $('#sidebody').addEventListener('click', (e) => {
     if (!e.target.closest('#nbnewbtn')) return;
